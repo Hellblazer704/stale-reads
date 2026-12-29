@@ -2,6 +2,7 @@ package predict
 
 import (
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"reflect"
 	"sort"
@@ -241,6 +242,25 @@ func TestRecentRowsLeadNewestFirstLists(t *testing.T) {
 		if r.Stale != (Range{0, 1}) || r.Expected < c.odds-0.001 || r.Expected > c.odds+0.001 {
 			t.Errorf("%s; %s: %v about %.3f, want about %.3f", c.write, c.read, r.Stale, r.Expected, c.odds)
 		}
+	}
+}
+
+// Many unlikely conflicts add up, however many there are.
+func TestManyUnlikelyConflictsAddUp(t *testing.T) {
+	steps := [][3]any{}
+	for i := 0; i < 500; i++ {
+		steps = append(steps, [3]any{i, "a", fmt.Sprintf("update r set v=1 where id=%d", i)})
+	}
+	steps = append(steps, [3]any{501, "a", "select v from r where g=1"})
+	h := build(t, script(steps...), history.Options{Catalog: &catalog.Catalog{Unique: map[string][]string{"r": {"id"}},
+		Rows: map[string]float64{"r": 50000}, Distinct: map[string]map[string]float64{"r": {"g": 250}}}})
+	want := 1 - math.Pow(1-1.0/250, 500)
+	r := outcome(h, 1000, Policy{Name: "all"})
+	if r.Expected < want-0.001 || r.Expected > want+0.001 {
+		t.Errorf("%.3f, want %.3f", r.Expected, want)
+	}
+	if n := len(Scan(h, Keys, 1000*ms)[0].Maybe); n > 250 {
+		t.Errorf("%d entries kept", n)
 	}
 }
 

@@ -173,16 +173,39 @@ type Ages struct {
 	Maybe                  []Odds
 }
 
-// Odds is one group of possible conflicts: the writes of one transaction.
+// Odds is one group of possible conflicts: the writes of one transaction or, far
+// back in a long list, of a few that were close in time.
 type Odds struct {
 	Age   int64
 	Table int32
 	P     float64
 }
 
-// maxMaybe bounds the memory for reads that many writes may touch. The newest
-// writes are kept, and they decide.
+// maxMaybe bounds the memory for reads that many writes may touch. Beyond it, writes
+// whose ages differ by less than 2% share an entry. None may be left out: a thousand
+// writes that each hit the read once in 250 times make a stale answer near certain.
 const maxMaybe = 40
+
+// maybe adds a possible conflict. Calls for one table come newest first.
+func (a *Ages) maybe(last *Odds, age int64, table int32, p float64) {
+	n := len(a.Maybe)
+	if last.Age == age && last.Table == table && n > 0 { // one transaction: they hit or miss together
+		if p > last.P {
+			e := &a.Maybe[n-1]
+			e.P = 1 - (1-e.P)*(1-p)/(1-last.P)
+			last.P = p
+		}
+		return
+	}
+	*last = Odds{age, table, p}
+	if n >= maxMaybe {
+		if e := &a.Maybe[n-1]; e.Table == table && age >= e.Age && age-e.Age < e.Age/50 {
+			e.P = 1 - (1-e.P)*(1-p)
+			return
+		}
+	}
+	a.Maybe = append(a.Maybe, *last)
+}
 
 // Reaches reports whether a write of the given age could be missing from a
 // replica that is behind, allowing for the resolution of the log.
@@ -254,6 +277,7 @@ func Scan(h *history.History, method Method, horizon int64) []Ages {
 		judge = func(*history.Ref, *history.Write) (Certainty, float64) { return Likely, 1 }
 	}
 	newest := func(list []int32, r *history.Read, ref *history.Ref, likely, possible *int64, a *Ages) {
+		last := Odds{Age: Never}
 		t := r.T
 		i := sort.Search(len(list), func(i int) bool { return h.Writes[list[i]].T >= t+Tick })
 		for i--; i >= 0; i-- {
@@ -274,12 +298,7 @@ func Scan(h *history.History, method Method, horizon int64) []Ages {
 					a.By = list[i]
 				}
 				if c == Possible {
-					n := len(a.Maybe)
-					if n > 0 && a.Maybe[n-1].Age == age && a.Maybe[n-1].Table == w.Table {
-						a.Maybe[n-1].P = max(a.Maybe[n-1].P, p)
-					} else if n < maxMaybe {
-						a.Maybe = append(a.Maybe, Odds{age, w.Table, p})
-					}
+					a.maybe(&last, age, w.Table, p)
 				}
 			}
 			switch c {
