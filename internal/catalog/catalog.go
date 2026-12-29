@@ -23,12 +23,15 @@ type ForeignKey struct {
 
 // Catalog is safe to store: it holds names, never rows.
 type Catalog struct {
-	Columns   map[string][]string     `json:"columns"`
-	Unique    map[string][]string     `json:"unique"` // single-column unique keys
-	Views     map[string][]string     `json:"views"`
-	Cascades  map[string][]ForeignKey `json:"cascades"`
-	Triggers  map[string][]string     `json:"triggers"` // table -> tables its triggers write; "?" when unclear
-	Functions map[string]string       `json:"functions"`
+	Columns   map[string][]string           `json:"columns"`
+	Unique    map[string][]string           `json:"unique"` // single-column unique keys
+	Views     map[string][]string           `json:"views"`
+	Cascades  map[string][]ForeignKey       `json:"cascades"`
+	Triggers  map[string][]string           `json:"triggers"` // table -> tables its triggers write; "?" when unclear
+	Functions map[string]string             `json:"functions"`
+	Serial    map[string][]string           `json:"serial"`   // keys numbered upwards by a sequence
+	Rows      map[string]float64            `json:"rows"`     // planner's row estimates
+	Distinct  map[string]map[string]float64 `json:"distinct"` // planner's distinct value estimates
 
 	cols map[string]map[string]bool
 }
@@ -38,7 +41,8 @@ const name = `case when n.nspname='public' then c.relname else n.nspname||'.'||c
 // Load reads the catalog of a live database.
 func Load(ctx context.Context, conn *pgx.Conn) (*Catalog, error) {
 	c := &Catalog{Columns: map[string][]string{}, Unique: map[string][]string{}, Views: map[string][]string{},
-		Cascades: map[string][]ForeignKey{}, Triggers: map[string][]string{}, Functions: map[string]string{}}
+		Cascades: map[string][]ForeignKey{}, Triggers: map[string][]string{}, Functions: map[string]string{},
+		Serial: map[string][]string{}, Rows: map[string]float64{}, Distinct: map[string]map[string]float64{}}
 	user := ` n.nspname not in ('pg_catalog','information_schema','pg_toast') `
 	pairs := func(into map[string][]string, sql string) error {
 		rows, err := conn.Query(ctx, sql)
@@ -56,6 +60,34 @@ func Load(ctx context.Context, conn *pgx.Conn) (*Catalog, error) {
 	if err := pairs(c.Unique, `select `+name+`, a.attname from pg_index i join pg_class c on c.oid=i.indrelid
 		join pg_namespace n on n.oid=c.relnamespace join pg_attribute a on a.attrelid=c.oid and a.attnum=i.indkey[0]
 		where i.indisunique and i.indnkeyatts=1 and i.indpred is null and i.indexprs is null and`+user+`order by 1,2`); err != nil {
+		return nil, err
+	}
+	if err := pairs(c.Serial, `select `+name+`, a.attname from pg_attribute a join pg_class c on c.oid=a.attrelid
+		join pg_namespace n on n.oid=c.relnamespace left join pg_attrdef d on d.adrelid=c.oid and d.adnum=a.attnum
+		where c.relkind in ('r','p') and a.attnum>0 and (a.attidentity<>'' or pg_get_expr(d.adbin, d.adrelid) like 'nextval(%') and`+user+`order by 1,2`); err != nil {
+		return nil, err
+	}
+	stats, err := conn.Query(ctx, `select `+name+`, greatest(c.reltuples,0)::float8, coalesce(s.attname,''), coalesce(s.n_distinct,0)::float8
+		from pg_class c join pg_namespace n on n.oid=c.relnamespace left join pg_stats s on s.schemaname=n.nspname and s.tablename=c.relname and not s.inherited
+		where c.relkind in ('r','p','m') and`+user)
+	if err != nil {
+		return nil, err
+	}
+	var st, sc string
+	var rowsEst, nd float64
+	if _, err := pgx.ForEachRow(stats, []any{&st, &rowsEst, &sc, &nd}, func() error {
+		c.Rows[st] = rowsEst
+		if nd < 0 { // a share of the rows
+			nd = -nd * rowsEst
+		}
+		if nd > 0 {
+			if c.Distinct[st] == nil {
+				c.Distinct[st] = map[string]float64{}
+			}
+			c.Distinct[st][sc] = nd
+		}
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	// Plain views only: a materialized view is a table that REFRESH writes.

@@ -33,6 +33,13 @@ type TableRead struct {
 	Cols  map[string]bool      // columns the query looks at
 	All   bool                 // looks at every column
 	Exact bool                 // the equalities are the only filter on this table
+	Joins []Join               // equalities with columns of other tables, not pinned to a value
+}
+
+// Join says Col equals a column of another table, whose filter is Other.
+type Join struct {
+	Col   string
+	Other *TableRead
 }
 
 // TableWrite is one table changed by a statement.

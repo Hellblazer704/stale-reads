@@ -39,6 +39,7 @@ type PolicyRow struct {
 	MovedReads   float64 `json:"moved_reads"` // share of all reads
 	MovedTime    float64 `json:"moved_time"`  // share of all statement time
 	Stale        Span    `json:"stale"`       // shares of moved reads
+	Expected     float64 `json:"stale_expected"`
 	OwnMissing   Span    `json:"own_write_missing"`
 	Backwards    Span    `json:"went_backwards"`
 	UsersLow     int     `json:"users_low"`
@@ -64,6 +65,8 @@ type QueryRow struct {
 	Reads       int      `json:"reads"`
 	Time        float64  `json:"time"` // share of all statement time
 	Stale       Span     `json:"stale"`
+	Expected    float64  `json:"stale_expected"`
+	After       string   `json:"after,omitempty"` // the write that gets in the way most often
 	OwnMissing  Span     `json:"own_write_missing"`
 	Verdict     string   `json:"verdict"` // move, stick, keep or unsure
 	Why         string   `json:"why"`
@@ -159,7 +162,7 @@ func Build(h *history.History, st pglog.Stats, m lag.Model, opt Options) (*Repor
 func row(x *predict.Result) PolicyRow {
 	return PolicyRow{Name: x.Policy.Name, WindowMS: float64(x.Policy.Window) / 1000,
 		MovedReads: share(x.Moved, x.Reads), MovedTime: float64(x.MovedCost) / float64(max(1, x.TotalCost)),
-		Stale: span(x.Stale, x.Moved), OwnMissing: span(x.Own, x.Moved), Backwards: span(x.Backwards, x.Moved),
+		Stale: span(x.Stale, x.Moved), Expected: x.Expected / float64(max(1, x.Moved)), OwnMissing: span(x.Own, x.Moved), Backwards: span(x.Backwards, x.Moved),
 		UsersLow: x.UsersOwn.Low, UsersHigh: x.UsersOwn.High,
 		Waits: share(x.Waits, x.Moved), WaitMedianMS: float64(x.WaitMedian) / 1000, WaitP99MS: float64(x.WaitP99) / 1000}
 }
@@ -171,9 +174,20 @@ const minReads = 100
 func queryRow(h *history.History, q *predict.QueryResult, total int64, opt Options) QueryRow {
 	x := h.Queries[q.Query]
 	r := QueryRow{Fingerprint: x.Fingerprint, Tables: x.Tables, Reads: q.Reads, Time: float64(q.Cost) / float64(max(1, total)),
-		Stale: span(q.Stale, q.Moved), OwnMissing: span(q.Own, q.Moved)}
+		Stale: span(q.Stale, q.Moved), Expected: q.Expected / float64(max(1, q.Moved)), OwnMissing: span(q.Own, q.Moved)}
 	if opt.ShowSQL {
 		r.SQL = x.SQL
+	}
+	most := 0
+	for id, n := range q.By {
+		w := h.Queries[id]
+		name := w.Fingerprint + " " + strings.Join(w.Tables, ",")
+		if opt.ShowSQL {
+			name = w.SQL
+		}
+		if n > most || n == most && name < r.After {
+			most, r.After = n, name
+		}
 	}
 	switch {
 	case q.Moved == 0:
@@ -252,6 +266,13 @@ func (s Span) String() string {
 	return pct(s.High)
 }
 
+func estimate(x float64, s Span) string {
+	if s.Low == s.High {
+		return pct(x)
+	}
+	return fmt.Sprintf("about %s (%s)", pct(x), s)
+}
+
 func msText(x float64) string {
 	return (time.Duration(x*1000) * time.Microsecond).String()
 }
@@ -286,7 +307,7 @@ func (r *Report) WriteText(w io.Writer, top int) error {
 		} else {
 			users += fmt.Sprintf(" of %d", r.Users)
 		}
-		fmt.Fprintf(t, "%s\t%s\t%s\t%s\t%s\t%s\n", p.Label(), pct(p.MovedTime), p.OwnMissing, p.Backwards, p.Stale, users)
+		fmt.Fprintf(t, "%s\t%s\t%s\t%s\t%s\t%s\n", p.Label(), pct(p.MovedTime), p.OwnMissing, p.Backwards, estimate(p.Expected, p.Stale), users)
 	}
 	t.Flush()
 	for _, p := range r.Policies {
@@ -355,18 +376,25 @@ func (r *Report) WriteRoutes(w io.Writer) error {
 	return e.Encode(map[string]any{"lag": r.Lag, "target": r.Target, "safe_to_move": out})
 }
 
-// WriteHTML is filled in by html.go.
-
 // WriteComparison prints a validation.
-func WriteComparison(w io.Writer, c *predict.Comparison, m lag.Model) error {
-	fmt.Fprintf(w, "%d reads ran on both servers; %d were matched to the log. Lag %s.\n", c.Observed, c.Matched, m)
+func WriteComparison(w io.Writer, c *predict.Comparison, m lag.Model, byQuery bool) error {
+	fmt.Fprintf(w, "%d reads ran on both servers; %d of them count (%d were in transactions that went on to write, %d came too early, %d failed on the replica).\nLag %s.\n",
+		c.Observed, c.Matched, c.Pinned, c.Outside, c.Failed, m)
 	fmt.Fprintf(w, "On the replica %d (%s) really returned something else.\n\n", c.Stale, pct(c.Rate))
 	t := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(t, "PREDICTOR\tSTALE\tMISSED\tFALSE ALARMS\tMEAN ERROR\tWORST ERROR")
 	for _, s := range c.Scores {
-		fmt.Fprintf(t, "%s\t%s\t%d\t%d\t%.2f pp\t%.2f pp\n", s.Name, pct(s.Rate), s.Missed, s.Predicted-s.Hits, s.MeanErr*100, s.WorstErr*100)
+		fmt.Fprintf(t, "%s\t%s\t%.0f\t%.0f\t%.2f pp\t%.2f pp\n", s.Name, pct(s.Rate), s.Missed, s.Predicted-s.Hits, s.MeanErr*100, s.WorstErr*100)
 	}
 	t.Flush()
 	fmt.Fprintf(w, "\nErrors are per query, over the %d queries with at least %d reads (pp = percentage points).\n", c.Queries, c.MinReads)
+	if byQuery {
+		fmt.Fprintln(w)
+		fmt.Fprintln(t, "READS\tSTALE\tESTIMATE\tLOW\tHIGH\tTABLE\tMISSED\tQUERY")
+		for _, q := range c.PerQuery {
+			fmt.Fprintf(t, "%d\t%d\t%.1f\t%.0f\t%.0f\t%.0f\t%d\t%s\n", q.Reads, q.Stale, q.Said[0], q.Said[1], q.Said[2], q.Said[3], q.Missed, q.SQL)
+		}
+		t.Flush()
+	}
 	return nil
 }

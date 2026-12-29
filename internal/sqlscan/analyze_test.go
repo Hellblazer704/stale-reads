@@ -86,6 +86,7 @@ func TestAnalyze(t *testing.T) {
 		{"insert into a(id,v) values (1,'x'),(2,'y')", "write | INS a old[] new[id=1/2,v=x/y] set[]"},
 		{"insert into a(id,v) values ($1, now())", "write unstable | INS a old[] new[id=$1] set[]"},
 		{"insert into a(id,v) values (1,'x') on conflict (id) do update set v=excluded.v", "write | INS a old[] new[id=1] set[]"},
+		{"insert into a(id,v) select $1, f.v from b f where f.id=2", "write | b eq[id=2] cols[id,v] exact | INS a old[] new[id=$1] set[]"},
 		{"update a set v='x', n=n+1 where id=1", "write | a eq[id=1] cols[id,n] exact | UPD a old[id=1] new[v=x] set[n,v]"},
 		{"delete from a where id=1", "write | a eq[id=1] cols[id] exact | DEL a old[id=1] new[] set[]"},
 		{"truncate a, b", "write | ALL a old[] new[] set[] | ALL b old[] new[] set[]"},

@@ -4,9 +4,12 @@ package history
 import (
 	"fmt"
 	"hash/maphash"
+	"maps"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	pgquery "github.com/wasilibs/go-pgquery"
@@ -23,7 +26,9 @@ const Unknown = int32(-1)
 type Cond struct {
 	Col  int32
 	Vals []uint64
-	Key  bool // the column identifies a row on its own
+	Key  bool    // the column identifies a row on its own
+	Num  int64   // the value as a number, for keys numbered by a sequence
+	Odds float64 // share of the table's rows one such condition picks; 1 if unknown
 }
 
 // Ref is one table use of a read.
@@ -33,7 +38,9 @@ type Ref struct {
 	Cols      map[int32]bool
 	All       bool
 	Exact     bool
-	FirstSeen int64 // when the log first showed this unique key; 0 if not applicable
+	FirstSeen int64   // when the log first showed this unique key; 0 if not applicable
+	Serial    bool    // FirstSeen comes from a sequence, so an unseen key means a new row
+	JoinOdds  float64 // share of the rows that joins to other tables pick; 1 if unknown
 }
 
 // Read is a query that ran outside any writing transaction, or was pinned.
@@ -55,9 +62,12 @@ type Write struct {
 	T     int64
 	Table int32
 	User  int32
+	Query int32
 	Op    sqlscan.Op
 	Set   map[int32]bool // columns an UPDATE assigned; nil means all
 	Conds []Cond         // values known for the row, before or after
+
+	assigned map[int32]uint64 // exact new values of an UPDATE
 }
 
 // Query is a group of statements that differ only in literals.
@@ -195,6 +205,7 @@ func Build(entries []pglog.Entry, opt Options) (*History, error) {
 		h.Users = 0
 	}
 	sort.SliceStable(h.Writes, func(i, j int) bool { return h.Writes[i].T < h.Writes[j].T })
+	b.dropNoOps()
 	sort.SliceStable(h.Reads, func(i, j int) bool { return h.Reads[i].T < h.Reads[j].T })
 	for i := range h.Reads {
 		if h.Reads[i].User == Unknown {
@@ -426,7 +437,7 @@ func (b *builder) stmt(st *sqlscan.Stmt, s *session, query, user int32, start, e
 	case sqlscan.Write:
 		for i := range st.Writes {
 			if !s.temp[st.Writes[i].Table] {
-				b.write(&st.Writes[i], s, user, bind)
+				b.write(&st.Writes[i], s, query, user, bind)
 			}
 		}
 		if !s.inTxn && !multi {
@@ -565,6 +576,7 @@ func parseArray(s string) ([]string, bool) {
 var (
 	dateRE    = regexp.MustCompile(`^\d{4}-\d\d-\d\d`)
 	uuidRE    = regexp.MustCompile(`^\{?[0-9a-fA-F]{8}-?([0-9a-fA-F]{4}-?){3}[0-9a-fA-F]{12}\}?$`)
+	floatRE   = regexp.MustCompile(`^[+-]?\d*\.?\d*[eE][+-]?\d+$`)
 	decimalRE = regexp.MustCompile(`^[+-]?\d+(\.\d+)?$`)
 )
 
@@ -588,8 +600,8 @@ func normal(v string) (string, bool) {
 			v = strings.TrimRight(strings.TrimRight(v, "0"), ".")
 		}
 		return v, true
-	case len(v) > 0 && (v[0] >= '0' && v[0] <= '9' || v[0] == '-') && strings.ContainsAny(v, "eE.") && !strings.ContainsAny(v, " /@"):
-		return "", false // floats in scientific form
+	case floatRE.MatchString(v), v == pglog.Null:
+		return "", false
 	}
 	return strings.ToLower(v), true // case may not matter to a citext column
 }
@@ -608,10 +620,10 @@ func (b *builder) ref(tr *sqlscan.TableRead, bind binder) Ref {
 		cols = b.cols(tr.Cols)
 		b.setIDs[tr] = cols
 	}
-	r := Ref{Table: b.table(tr.Table), Cols: cols, All: tr.All, Exact: tr.Exact}
+	r := Ref{Table: b.table(tr.Table), Cols: cols, All: tr.All, Exact: tr.Exact, JoinOdds: b.joinOdds(tr)}
 	for col, ops := range tr.Eq {
 		if vals := b.hash(ops, bind); vals != nil {
-			r.Conds = append(r.Conds, Cond{intern(b.names, col), vals, b.unique(tr.Table, col)})
+			r.Conds = append(r.Conds, b.cond(tr.Table, col, vals, ops, bind))
 		} else {
 			r.Exact = false
 		}
@@ -620,21 +632,29 @@ func (b *builder) ref(tr *sqlscan.TableRead, bind binder) Ref {
 	return r
 }
 
-func (b *builder) write(tw *sqlscan.TableWrite, s *session, user int32, bind binder) {
+func (b *builder) write(tw *sqlscan.TableWrite, s *session, query, user int32, bind binder) {
 	set, ok := b.upIDs[tw]
 	if !ok && tw.Op == sqlscan.Update {
 		set = b.cols(tw.Set)
 		b.upIDs[tw] = set
 	}
-	w := Write{Table: b.table(tw.Table), User: user, Op: tw.Op, Set: set}
+	w := Write{Table: b.table(tw.Table), Query: query, User: user, Op: tw.Op, Set: set}
 	add := func(col string, vals []uint64) {
 		if vals != nil {
-			w.Conds = append(w.Conds, Cond{intern(b.names, col), vals, b.unique(tw.Table, col)})
+			w.Conds = append(w.Conds, b.cond(tw.Table, col, vals, tw.New[col], bind))
 		}
 	}
 	if tw.Op == sqlscan.Insert {
 		for col, ops := range tw.New {
 			add(col, b.hash(ops, bind))
+		}
+	}
+	if tw.Op == sqlscan.Update {
+		w.assigned = map[int32]uint64{}
+		for col, ops := range tw.New {
+			if v, ok := bind(ops[0]); ok && len(ops) == 1 {
+				w.assigned[intern(b.names, col)] = maphash.String(b.seed, v)
+			}
 		}
 	}
 	for col, ops := range tw.Old {
@@ -651,11 +671,11 @@ func (b *builder) write(tw *sqlscan.TableWrite, s *session, user int32, bind bin
 		add(col, vals)
 	}
 	s.writes = append(s.writes, w)
-	b.sideEffects(tw.Table, tw.Op, w.Conds, s, user, 0)
+	b.sideEffects(tw.Table, tw.Op, w.Conds, s, query, user, 0)
 }
 
 // sideEffects adds the writes that cascades and triggers make unseen.
-func (b *builder) sideEffects(table string, op sqlscan.Op, conds []Cond, s *session, user int32, depth int) {
+func (b *builder) sideEffects(table string, op sqlscan.Op, conds []Cond, s *session, query, user int32, depth int) {
 	c := b.opt.Catalog
 	if c == nil || depth > 5 {
 		return
@@ -664,30 +684,153 @@ func (b *builder) sideEffects(table string, op sqlscan.Op, conds []Cond, s *sess
 		if op == sqlscan.Insert || op == sqlscan.Update || op == sqlscan.Delete && !fk.Delete {
 			continue
 		}
-		w := Write{Table: b.table(fk.Child), User: user, Op: sqlscan.Delete}
+		w := Write{Table: b.table(fk.Child), Query: query, User: user, Op: sqlscan.Delete}
 		for _, k := range conds {
 			if k.Col == intern(b.names, fk.ParentCol) {
-				w.Conds = []Cond{{intern(b.names, fk.ChildCol), k.Vals, b.unique(fk.Child, fk.ChildCol)}}
+				w.Conds = []Cond{{Col: intern(b.names, fk.ChildCol), Vals: k.Vals, Key: b.unique(fk.Child, fk.ChildCol), Odds: 1}}
 			}
 		}
 		s.writes = append(s.writes, w)
-		b.sideEffects(fk.Child, sqlscan.Delete, w.Conds, s, user, depth+1)
+		b.sideEffects(fk.Child, sqlscan.Delete, w.Conds, s, query, user, depth+1)
 	}
 	for _, t := range c.Triggers[table] {
 		if t == "?" {
 			b.h.GuessedTriggers = true
 			continue
 		}
-		s.writes = append(s.writes, Write{Table: b.table(t), User: user, Op: sqlscan.Whole})
+		s.writes = append(s.writes, Write{Table: b.table(t), Query: query, User: user, Op: sqlscan.Whole})
+	}
+}
+
+// cond packs an equality with what the catalog knows about its column.
+func (b *builder) cond(table, col string, vals []uint64, ops []sqlscan.Operand, bind binder) Cond {
+	c := Cond{Col: intern(b.names, col), Vals: vals, Key: b.unique(table, col), Odds: 1}
+	if n := b.distinct(table, col); n > 0 {
+		c.Odds = min(1, float64(len(vals))/n)
+	}
+	if b.serial(table, col) && len(ops) == 1 && !ops[0].Array {
+		if v, ok := bind(ops[0]); ok {
+			c.Num, _ = strconv.ParseInt(v, 10, 64)
+		}
+	}
+	return c
+}
+
+func (b *builder) distinct(table, col string) float64 {
+	if b.opt.Catalog == nil {
+		return 0
+	}
+	if b.unique(table, col) {
+		return b.opt.Catalog.Rows[table]
+	}
+	return b.opt.Catalog.Distinct[table][col]
+}
+
+func (b *builder) serial(table, col string) bool {
+	return b.opt.Catalog != nil && slices.Contains(b.opt.Catalog.Serial[table], col)
+}
+
+// joinOdds estimates the share of a table's rows that a join picks: the rows the
+// other side contributes, over the distinct values of the join column.
+func (b *builder) joinOdds(tr *sqlscan.TableRead) float64 {
+	odds := 1.0
+	if b.opt.Catalog == nil {
+		return odds
+	}
+	for _, j := range tr.Joins {
+		n := b.distinct(tr.Table, j.Col)
+		rows := b.opt.Catalog.Rows[j.Other.Table]
+		if n <= 0 || rows <= 0 {
+			continue
+		}
+		for col := range j.Other.Eq {
+			if d := b.distinct(j.Other.Table, col); d > 0 {
+				rows /= d
+			}
+		}
+		odds = min(odds, max(1, rows)/n)
+	}
+	return odds
+}
+
+// dropNoOps removes columns from an UPDATE that sets them to the value the same
+// row was last given. Object-relational mappers rewrite whole rows, so most of
+// what they assign does not change.
+func (b *builder) dropNoOps() {
+	type row struct {
+		table, col int32
+		key        uint64
+	}
+	last := map[row]map[int32]uint64{}
+	byTable := map[int32][]row{}
+	for i := range b.h.Writes {
+		w := &b.h.Writes[i]
+		var id row
+		found := false
+		if w.Op == sqlscan.Update {
+			for _, c := range w.Conds {
+				if c.Key && len(c.Vals) == 1 {
+					id, found = row{w.Table, c.Col, c.Vals[0]}, true
+					break
+				}
+			}
+		}
+		switch {
+		case w.Op == sqlscan.Insert:
+			continue
+		case !found: // it may have changed any row
+			for _, r := range byTable[w.Table] {
+				if w.Set == nil {
+					delete(last, r)
+					continue
+				}
+				for c := range w.Set {
+					delete(last[r], c)
+				}
+			}
+			if w.Set == nil {
+				byTable[w.Table] = nil
+			}
+			continue
+		}
+		known := last[id]
+		if known == nil {
+			known = map[int32]uint64{}
+			last[id] = known
+			byTable[w.Table] = append(byTable[w.Table], id)
+		}
+		var set map[int32]bool
+		for c := range w.Set {
+			v, ok := w.assigned[c]
+			if ok && known[c] == v {
+				if set == nil {
+					set = maps.Clone(w.Set)
+				}
+				delete(set, c)
+			}
+			if ok {
+				known[c] = v
+			} else {
+				delete(known, c)
+			}
+		}
+		if set != nil {
+			w.Set = set
+		}
+		w.assigned = nil
 	}
 }
 
 // firstSeen notes, for reads by a unique key, when the log first showed that
-// key. A row whose key was already in use cannot be the one a later INSERT made.
+// key, or for sequence keys a higher one. A row whose key was already in use
+// cannot be the one a later INSERT made.
 func (b *builder) firstSeen() {
 	if b.opt.Catalog == nil {
 		return
 	}
+	type column struct{ table, col int32 }
+	type mark struct{ t, num int64 }
+	highest := map[column][]mark{} // rising
 	for i := range b.h.Reads {
 		r := &b.h.Reads[i]
 		for j := range r.Refs {
@@ -695,6 +838,17 @@ func (b *builder) firstSeen() {
 			for _, c := range ref.Conds {
 				if !c.Key {
 					continue
+				}
+				if c.Num > 0 {
+					k := column{ref.Table, c.Col}
+					m := highest[k]
+					if n := len(m); n == 0 || c.Num > m[n-1].num {
+						m = append(m, mark{r.T, c.Num})
+						highest[k] = m
+					}
+					at := sort.Search(len(m), func(i int) bool { return m[i].num >= c.Num })
+					ref.FirstSeen, ref.Serial = m[at].t, true
+					break
 				}
 				last := int64(0)
 				for _, v := range c.Vals {

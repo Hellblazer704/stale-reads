@@ -286,8 +286,11 @@ func (r *Reader) Finish() {
 	sort.SliceStable(r.Entries, func(i, j int) bool { return r.Entries[i].T < r.Entries[j].T })
 }
 
+// Null stands for a NULL parameter.
+const Null = "\x00null"
+
 // Params parses "Parameters: $1 = 'x', $2 = NULL". A missing key means the value
-// is NULL, or was cut short by log_parameter_max_length.
+// was cut short by log_parameter_max_length.
 func Params(detail string) map[int]string {
 	i := strings.Index(detail, "$")
 	if i < 0 || !strings.HasPrefix(strings.ToLower(detail), "parameters:") {
@@ -306,6 +309,7 @@ func Params(detail string) map[int]string {
 		}
 		s = s[eq+3:]
 		if !strings.HasPrefix(s, "'") {
+			out[n] = Null
 			if c := strings.Index(s, ", "); c >= 0 {
 				s = s[c+2:]
 				continue

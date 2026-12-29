@@ -261,6 +261,14 @@ func (a *analysis) finish(s *scope) {
 			}
 		}
 	}
+	for _, e := range s.edges {
+		if _, have := e.to.r.Eq[e.to.col]; !have {
+			e.to.r.Joins = append(e.to.r.Joins, Join{e.to.col, e.from.r})
+			if len(e.to.r.Eq) == 0 { // only the join says which rows matter
+				e.to.r.Exact = false
+			}
+		}
+	}
 	for _, src := range s.sources {
 		if src.read != nil {
 			a.st.Reads = append(a.st.Reads, *src.read)
@@ -690,6 +698,14 @@ func (a *analysis) insert(q *pg.InsertStmt, parent *scope) {
 			delete(w.New, c)
 		}
 	} else if sel != nil {
+		// INSERT ... SELECT $1, $2 WHERE ... gives the same constants to every row.
+		if sel.Larg == nil && len(sel.TargetList) == len(cols) {
+			for i, t := range sel.TargetList {
+				if v, ok := operand(t.GetResTarget().GetVal()); ok {
+					w.New[cols[i]] = []Operand{v}
+				}
+			}
+		}
 		a.selectStmt(sel, s)
 	}
 	if oc := q.OnConflictClause; oc != nil && oc.Action == pg.OnConflictAction_ONCONFLICT_UPDATE {

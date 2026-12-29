@@ -31,13 +31,14 @@ const (
 	Any    Method = "any"    // any write at all
 )
 
-// Conflict says whether write w can change what read ref sees.
-func Conflict(ref *history.Ref, w *history.Write) Certainty {
+// Conflict says whether write w can change what read ref sees, and for a possible
+// conflict, how probable it is given the planner's statistics.
+func Conflict(ref *history.Ref, w *history.Write) (Certainty, float64) {
 	if ref.Table != w.Table {
-		return None
+		return None, 0
 	}
 	if w.Op == sqlscan.Whole {
-		return Possible
+		return Possible, 1
 	}
 	if w.Op == sqlscan.Update && !ref.All {
 		hit := false
@@ -48,33 +49,43 @@ func Conflict(ref *history.Ref, w *history.Write) Certainty {
 			}
 		}
 		if !hit {
-			return None
+			return None, 0
 		}
 	}
-	matched, key := 0, false
-	keyKnown := false
+	matched, key, odds := 0, false, ref.JoinOdds
 	for i := range ref.Conds {
 		rc := &ref.Conds[i]
+		known := false
 		for j := range w.Conds {
 			wc := &w.Conds[j]
 			if wc.Col != rc.Col {
 				continue
 			}
 			if !meet(rc.Vals, wc.Vals) {
-				return None
+				return None, 0
 			}
-			matched++
+			known = true
 			key = key || rc.Key
-			keyKnown = keyKnown || rc.Key
+		}
+		switch {
+		case known, w.Set[rc.Col]: // rewriting a filtered column moves the row in or out
+			matched++
+		default:
+			odds *= rc.Odds
 		}
 	}
-	if w.Op == sqlscan.Insert && !keyKnown && ref.FirstSeen > 0 && ref.FirstSeen < w.T {
-		return None
+	if w.Op == sqlscan.Insert && !key && ref.FirstSeen > 0 {
+		if ref.FirstSeen < w.T {
+			return None, 0
+		}
+		if ref.Serial { // a key above all earlier ones belongs to a new row
+			return Likely, 1
+		}
 	}
 	if key || ref.Exact && matched == len(ref.Conds) {
-		return Likely
+		return Likely, 1
 	}
-	return Possible
+	return Possible, odds
 }
 
 func meet(a, b []uint64) bool {
@@ -95,6 +106,33 @@ type Ages struct {
 	AnyLikely, AnyPossible int64
 	OwnLikely, OwnPossible int64
 	Gap                    int64 // since the user's last write of any kind
+	By                     int32 // the newest conflicting write, or -1
+	Maybe                  []Odds
+}
+
+// Odds is one group of possible conflicts: the writes of one transaction.
+type Odds struct {
+	Age   int64
+	Table int32
+	P     float64
+}
+
+// maxMaybe bounds the memory for reads that many writes may touch. The newest
+// writes are kept, and they decide.
+const maxMaybe = 40
+
+// Expected is the probability that the read is stale under a lag.
+func (a *Ages) Expected(behind int64) float64 {
+	if a.AnyLikely < behind {
+		return 1
+	}
+	fresh := 1.0
+	for _, o := range a.Maybe {
+		if o.Age < behind {
+			fresh *= 1 - o.P
+		}
+	}
+	return 1 - fresh
 }
 
 // Scan computes the ages of every read, looking back no further than horizon.
@@ -120,9 +158,9 @@ func Scan(h *history.History, method Method, horizon int64) []Ages {
 	}
 	conflict := Conflict
 	if method != Keys {
-		conflict = func(*history.Ref, *history.Write) Certainty { return Likely }
+		conflict = func(*history.Ref, *history.Write) (Certainty, float64) { return Likely, 1 }
 	}
-	newest := func(list []int32, ref *history.Ref, t int64, likely, possible *int64) {
+	newest := func(list []int32, ref *history.Ref, t int64, likely, possible *int64, a *Ages) {
 		i := sort.Search(len(list), func(i int) bool { return h.Writes[list[i]].T > t })
 		for i--; i >= 0; i-- {
 			w := &h.Writes[list[i]]
@@ -130,7 +168,21 @@ func Scan(h *history.History, method Method, horizon int64) []Ages {
 			if age >= horizon || age >= *likely {
 				return
 			}
-			switch conflict(ref, w) {
+			c, p := conflict(ref, w)
+			if c != None && a != nil {
+				if age < *possible {
+					a.By = list[i]
+				}
+				if c == Possible {
+					n := len(a.Maybe)
+					if n > 0 && a.Maybe[n-1].Age == age && a.Maybe[n-1].Table == w.Table {
+						a.Maybe[n-1].P = max(a.Maybe[n-1].P, p)
+					} else if n < maxMaybe {
+						a.Maybe = append(a.Maybe, Odds{age, w.Table, p})
+					}
+				}
+			}
+			switch c {
 			case Likely:
 				*likely, *possible = age, min(*possible, age)
 				return
@@ -143,7 +195,7 @@ func Scan(h *history.History, method Method, horizon int64) []Ages {
 	for i := range h.Reads {
 		r := &h.Reads[i]
 		a := &out[i]
-		*a = Ages{Never, Never, Never, Never, Never}
+		*a = Ages{Never, Never, Never, Never, Never, -1, nil}
 		if r.Pinned != 0 {
 			continue
 		}
@@ -162,12 +214,12 @@ func Scan(h *history.History, method Method, horizon int64) []Ages {
 				}
 				t = 0
 			}
-			newest(byTable[t], ref, r.T, &a.AnyLikely, &a.AnyPossible)
+			newest(byTable[t], ref, r.T, &a.AnyLikely, &a.AnyPossible, a)
 			if r.User != history.Unknown {
-				newest(byUser[ut{r.User, t}], ref, r.T, &a.OwnLikely, &a.OwnPossible)
+				newest(byUser[ut{r.User, t}], ref, r.T, &a.OwnLikely, &a.OwnPossible, nil)
 				if u := unknownWrites[t]; u != nil { // could be this user's
 					ignored := a.OwnLikely
-					newest(u, ref, r.T, &ignored, &a.OwnPossible)
+					newest(u, ref, r.T, &ignored, &a.OwnPossible, nil)
 				}
 			}
 		}
@@ -205,10 +257,11 @@ type Result struct {
 	Moved      int
 	MovedCost  int64
 	TotalCost  int64
-	Stale      Range // replica answer differs from the primary's
-	Own        Range // the user misses a write of their own
-	Backwards  Range // the user already saw the newer answer
-	UsersOwn   Range // distinct users who miss a write of their own
+	Expected   float64 // best estimate of Stale
+	Stale      Range   // replica answer differs from the primary's
+	Own        Range   // the user misses a write of their own
+	Backwards  Range   // the user already saw the newer answer
+	UsersOwn   Range   // distinct users who miss a write of their own
 	Users      int
 	Waits      int // wait: reads that found the replica behind
 	WaitMedian int64
@@ -226,8 +279,10 @@ type QueryResult struct {
 	Cost     int64
 	InTxn    int
 	Stale    Range
+	Expected float64
 	Own      Range
-	MaxStick int64 // the window that would have removed every own stale read
+	By       map[int32]int // which writes got in the way, by query
+	MaxStick int64         // the window that would have removed every own stale read
 }
 
 // Covered reports whether read i can be judged: far enough from the start of
@@ -256,7 +311,7 @@ func Run(h *history.History, ages []Ages, m lag.Model, p Policy) *Result {
 		res.Reads++
 		q := res.ByQuery[r.Query]
 		if q == nil {
-			q = &QueryResult{Query: r.Query}
+			q = &QueryResult{Query: r.Query, By: map[int32]int{}}
 			res.ByQuery[r.Query] = q
 		}
 		q.Reads++
@@ -297,6 +352,14 @@ func Run(h *history.History, ages []Ages, m lag.Model, p Policy) *Result {
 		stale := a.AnyPossible < behind
 		res.Stale.add(a.AnyLikely < behind, stale)
 		q.Stale.add(a.AnyLikely < behind, stale)
+		if stale {
+			e := a.Expected(behind)
+			res.Expected += e
+			q.Expected += e
+		}
+		if stale && a.By >= 0 {
+			q.By[h.Writes[a.By].Query]++
+		}
 		if a.OwnPossible < behind {
 			likely := a.OwnLikely < behind
 			res.Own.add(likely, true)

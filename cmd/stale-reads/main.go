@@ -400,6 +400,7 @@ func validate(args []string, out, errOut io.Writer) error {
 	observed := fs.String("observed", "observed.csv", "comparisons from `stale-reads proxy`")
 	trace := fs.String("lag-trace", "", "measured lag from the same run")
 	fixed := fs.Duration("lag", 0, "a constant lag to predict with, instead of --lag-trace")
+	byQuery := fs.Bool("queries", false, "list every query")
 	minReads := fs.Int("min-reads", 30, "leave queries with fewer reads out of the per-query errors")
 	asJSON := fs.Bool("json", false, "print JSON")
 	if err := fs.Parse(args); err != nil {
@@ -429,5 +430,5 @@ func validate(args []string, out, errOut io.Writer) error {
 	if *asJSON {
 		return writeJSON(out, c)
 	}
-	return report.WriteComparison(out, c, m)
+	return report.WriteComparison(out, c, m, *byQuery)
 }
