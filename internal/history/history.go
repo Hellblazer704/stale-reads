@@ -41,6 +41,7 @@ type Ref struct {
 	FirstSeen int64   // when the log first showed this unique key; 0 if not applicable
 	Serial    bool    // FirstSeen comes from a sequence, so an unseen key means a new row
 	JoinOdds  float64 // share of the rows that joins to other tables pick; 1 if unknown
+	joins     []join
 }
 
 // Read is a query that ran outside any writing transaction, or was pinned.
@@ -49,6 +50,7 @@ type Read struct {
 	Query    int32
 	User     int32
 	Session  int32
+	Order    int32 // position in the log, which is exact within a session
 	Seq      int32 // position among the session's successful statements
 	Key      uint64
 	Refs     []Ref
@@ -59,13 +61,14 @@ type Read struct {
 
 // Write is one table change, stamped with its commit time.
 type Write struct {
-	T     int64
-	Table int32
-	User  int32
-	Query int32
-	Op    sqlscan.Op
-	Set   map[int32]bool // columns an UPDATE assigned; nil means all
-	Conds []Cond         // values known for the row, before or after
+	T              int64
+	Table          int32
+	User           int32
+	Query          int32
+	Session, Order int32
+	Op             sqlscan.Op
+	Set            map[int32]bool // columns an UPDATE assigned; nil means all
+	Conds          []Cond         // values known for the row, before or after
 
 	assigned map[int32]uint64 // exact new values of an UPDATE
 }
@@ -125,6 +128,7 @@ type builder struct {
 	exact    map[string]cached    // by raw text, for prepared statements
 	sessions map[string]*session
 	seen     map[seenKey]int64
+	order    int32
 	idMode   string
 	idArg    string
 	setIDs   map[*sqlscan.TableRead]map[int32]bool
@@ -213,6 +217,7 @@ func Build(entries []pglog.Entry, opt Options) (*History, error) {
 		}
 	}
 	b.firstSeen()
+	b.observedOdds()
 	return h, nil
 }
 
@@ -342,6 +347,7 @@ func (b *builder) entry(e *pglog.Entry) {
 		return
 	}
 	b.h.Statements++
+	b.order++
 	b.h.Busy += e.Dur
 	s.seq++
 	sql, params := e.SQL, pglog.Params(e.Detail)
@@ -371,7 +377,7 @@ func (b *builder) entry(e *pglog.Entry) {
 	}
 	if info.err {
 		b.h.Unparsed++
-		b.h.Reads = append(b.h.Reads, Read{T: start, Dur: cost, Query: info.query, User: Unknown, Session: s.id, Seq: s.seq,
+		b.h.Reads = append(b.h.Reads, Read{T: start, Dur: cost, Query: info.query, User: Unknown, Session: s.id, Order: b.order, Seq: s.seq,
 			Pinned: b.pin("could not be parsed")})
 		return
 	}
@@ -411,7 +417,7 @@ func (b *builder) stmt(st *sqlscan.Stmt, s *session, query, user int32, start, e
 	case sqlscan.Opaque:
 		b.h.Opaque++
 	case sqlscan.Read:
-		r := Read{T: start, Dur: cost, Query: query, User: user, Session: s.id, Seq: s.seq, Unstable: st.Unstable, InTxn: s.inTxn}
+		r := Read{T: start, Dur: cost, Query: query, User: user, Session: s.id, Order: b.order, Seq: s.seq, Unstable: st.Unstable, InTxn: s.inTxn}
 		if st.Pinned != "" {
 			r.Pinned = b.pin(st.Pinned)
 		}
@@ -464,7 +470,7 @@ func (b *builder) finishTxn(s *session, commit bool, t int64) {
 	}
 	if commit {
 		for _, w := range s.writes {
-			w.T = t
+			w.T, w.Session, w.Order = t, s.id, b.order
 			if w.User == Unknown {
 				w.User = s.user
 			}
@@ -620,7 +626,7 @@ func (b *builder) ref(tr *sqlscan.TableRead, bind binder) Ref {
 		cols = b.cols(tr.Cols)
 		b.setIDs[tr] = cols
 	}
-	r := Ref{Table: b.table(tr.Table), Cols: cols, All: tr.All, Exact: tr.Exact, JoinOdds: b.joinOdds(tr)}
+	r := Ref{Table: b.table(tr.Table), Cols: cols, All: tr.All, Exact: tr.Exact, JoinOdds: 1, joins: b.joins(tr)}
 	for col, ops := range tr.Eq {
 		if vals := b.hash(ops, bind); vals != nil {
 			r.Conds = append(r.Conds, b.cond(tr.Table, col, vals, ops, bind))
@@ -730,17 +736,21 @@ func (b *builder) serial(table, col string) bool {
 	return b.opt.Catalog != nil && slices.Contains(b.opt.Catalog.Serial[table], col)
 }
 
-// joinOdds estimates the share of a table's rows that a join picks: the rows the
-// other side contributes, over the distinct values of the join column.
-func (b *builder) joinOdds(tr *sqlscan.TableRead) float64 {
-	odds := 1.0
+// join is a join column with the planner's distinct values for it, and the rows
+// the other table contributes. Zero distinct values means unknown.
+type join struct {
+	col            int32
+	distinct, rows float64
+}
+
+func (b *builder) joins(tr *sqlscan.TableRead) []join {
 	if b.opt.Catalog == nil {
-		return odds
+		return nil
 	}
+	var out []join
 	for _, j := range tr.Joins {
-		n := b.distinct(tr.Table, j.Col)
 		rows, ok := b.opt.Catalog.Rows[j.Other.Table]
-		if n <= 0 || !ok {
+		if !ok {
 			continue
 		}
 		for col := range j.Other.Eq {
@@ -748,9 +758,83 @@ func (b *builder) joinOdds(tr *sqlscan.TableRead) float64 {
 				rows /= d
 			}
 		}
-		odds = min(odds, rows/n)
+		out = append(out, join{intern(b.names, j.Col), b.distinct(tr.Table, j.Col), rows})
 	}
-	return odds
+	return out
+}
+
+// minObserved is how often a column must be compared in the log before its
+// observed values replace the planner's statistics.
+const minObserved = 20
+
+// observedOdds replaces the planner's odds with those of the log itself. The
+// statistics describe every row, but most rows of a grown table are never touched:
+// with 10,000 users of whom 12 are active, two random requests concern the same
+// user once in 12 times, not once in 10,000.
+func (b *builder) observedOdds() {
+	type column struct{ table, col int32 }
+	type tally struct {
+		n     float64
+		count map[uint64]float64
+	}
+	seen := map[column]*tally{}
+	add := func(table int32, conds []Cond) {
+		for _, c := range conds {
+			k := column{table, c.Col}
+			t := seen[k]
+			if t == nil {
+				t = &tally{count: map[uint64]float64{}}
+				seen[k] = t
+			}
+			t.n++
+			for _, v := range c.Vals {
+				t.count[v] += 1 / float64(len(c.Vals))
+			}
+		}
+	}
+	for i := range b.h.Reads {
+		for _, r := range b.h.Reads[i].Refs {
+			add(r.Table, r.Conds)
+		}
+	}
+	for i := range b.h.Writes {
+		add(b.h.Writes[i].Table, b.h.Writes[i].Conds)
+	}
+	same := map[column]float64{} // odds that two uses of a column name the same value
+	for k, t := range seen {
+		for _, c := range t.count {
+			same[k] += c / t.n * c / t.n
+		}
+	}
+	for i := range b.h.Reads {
+		refs := b.h.Reads[i].Refs
+		for j := range refs {
+			r := &refs[j]
+			for n := range r.Conds {
+				c := &r.Conds[n]
+				if t := seen[column{r.Table, c.Col}]; t.n >= minObserved {
+					c.Odds = 0
+					for _, v := range c.Vals {
+						c.Odds += t.count[v] / t.n
+					}
+					c.Odds = min(1, c.Odds)
+				}
+			}
+			for _, x := range r.joins {
+				one := 0.0
+				if x.distinct > 0 {
+					one = 1 / x.distinct
+				}
+				k := column{r.Table, x.col}
+				if t := seen[k]; t != nil && t.n >= minObserved {
+					one = same[k]
+				}
+				if one > 0 {
+					r.JoinOdds = min(r.JoinOdds, x.rows*one)
+				}
+			}
+		}
+	}
 }
 
 // dropNoOps removes columns from an UPDATE that sets them to the value the same

@@ -31,6 +31,10 @@ const (
 	Any    Method = "any"    // any write at all
 )
 
+// Tick is the resolution of log timestamps. Two events of different sessions that
+// the log puts within a tick of each other may have happened in either order.
+const Tick = 1000
+
 // Conflict says whether write w can change what read ref sees, and for a possible
 // conflict, how probable it is given the planner's statistics.
 func Conflict(ref *history.Ref, w *history.Write) (Certainty, float64) {
@@ -88,6 +92,11 @@ func Conflict(ref *history.Ref, w *history.Write) (Certainty, float64) {
 	return Possible, odds
 }
 
+// after reports whether the write certainly followed the read.
+func after(w *history.Write, r *history.Read) bool {
+	return w.T > r.T && w.Session == r.Session && w.Order > r.Order
+}
+
 func meet(a, b []uint64) bool {
 	for _, x := range a {
 		for _, y := range b {
@@ -121,15 +130,42 @@ type Odds struct {
 // writes are kept, and they decide.
 const maxMaybe = 40
 
+// Reaches reports whether a write of the given age could be missing from a
+// replica that is behind, allowing for the resolution of the log.
+func Reaches(age, behind int64) bool { return behind > 0 && age != Never && age-Tick < behind }
+
+// within is the probability that a write of the given age is missing from a
+// replica that is behind. The age is a difference of two rounded times. A write
+// that the log puts before the read is taken to be before it: requests follow
+// the writes that caused them, seldom the other way round.
+func within(age, behind int64) float64 {
+	if behind <= 0 || age < 0 {
+		return 0
+	}
+	below := func(x float64) float64 { // chance that the rounding error is below x ticks
+		switch {
+		case x <= -1:
+			return 0
+		case x >= 1:
+			return 1
+		case x < 0:
+			return (1 + x) * (1 + x) / 2
+		}
+		return 1 - (1-x)*(1-x)/2
+	}
+	before := below(float64(-age) / Tick)
+	return max(0, below(float64(behind-age)/Tick)-before) / (1 - before)
+}
+
 // Expected is the probability that the read is stale under a lag.
 func (a *Ages) Expected(behind int64) float64 {
-	if a.AnyLikely < behind {
-		return 1
-	}
 	fresh := 1.0
+	if a.AnyLikely != Never {
+		fresh -= within(a.AnyLikely, behind)
+	}
 	for _, o := range a.Maybe {
-		if o.Age < behind {
-			fresh *= 1 - o.P
+		if Reaches(o.Age, behind) {
+			fresh *= 1 - o.P*within(o.Age, behind)
 		}
 	}
 	return 1 - fresh
@@ -140,7 +176,7 @@ func Scan(h *history.History, method Method, horizon int64) []Ages {
 	byTable := map[int32][]int32{}
 	type ut struct{ u, t int32 }
 	byUser := map[ut][]int32{}
-	last := map[int32][]int64{}
+	last := map[int32][]int32{}
 	var unknownWrites = map[int32][]int32{}
 	for i := range h.Writes {
 		w := &h.Writes[i]
@@ -153,22 +189,29 @@ func Scan(h *history.History, method Method, horizon int64) []Ages {
 			unknownWrites[t] = append(unknownWrites[t], int32(i))
 		} else {
 			byUser[ut{w.User, t}] = append(byUser[ut{w.User, t}], int32(i))
-			last[w.User] = append(last[w.User], w.T)
+			last[w.User] = append(last[w.User], int32(i))
 		}
 	}
 	conflict := Conflict
 	if method != Keys {
 		conflict = func(*history.Ref, *history.Write) (Certainty, float64) { return Likely, 1 }
 	}
-	newest := func(list []int32, ref *history.Ref, t int64, likely, possible *int64, a *Ages) {
-		i := sort.Search(len(list), func(i int) bool { return h.Writes[list[i]].T > t })
+	newest := func(list []int32, r *history.Read, ref *history.Ref, likely, possible *int64, a *Ages) {
+		t := r.T
+		i := sort.Search(len(list), func(i int) bool { return h.Writes[list[i]].T >= t+Tick })
 		for i--; i >= 0; i-- {
 			w := &h.Writes[list[i]]
 			age := t - w.T
-			if age >= horizon || age >= *likely {
+			if age >= horizon+Tick || age >= *likely {
 				return
 			}
+			if after(w, r) {
+				continue
+			}
 			c, p := conflict(ref, w)
+			if age < 0 && c == Likely {
+				c = Possible // the write may have come second
+			}
 			if c != None && a != nil {
 				if age < *possible {
 					a.By = list[i]
@@ -201,8 +244,12 @@ func Scan(h *history.History, method Method, horizon int64) []Ages {
 		}
 		if r.User != history.Unknown {
 			l := last[r.User]
-			if j := sort.Search(len(l), func(j int) bool { return l[j] > r.T }); j > 0 {
-				a.Gap = r.T - l[j-1]
+			j := sort.Search(len(l), func(j int) bool { return h.Writes[l[j]].T >= r.T+Tick })
+			for j--; j >= 0; j-- {
+				if w := &h.Writes[l[j]]; !after(w, r) {
+					a.Gap = max(0, r.T-w.T)
+					break
+				}
 			}
 		}
 		for j := range r.Refs {
@@ -214,12 +261,12 @@ func Scan(h *history.History, method Method, horizon int64) []Ages {
 				}
 				t = 0
 			}
-			newest(byTable[t], ref, r.T, &a.AnyLikely, &a.AnyPossible, a)
+			newest(byTable[t], r, ref, &a.AnyLikely, &a.AnyPossible, a)
 			if r.User != history.Unknown {
-				newest(byUser[ut{r.User, t}], ref, r.T, &a.OwnLikely, &a.OwnPossible, nil)
+				newest(byUser[ut{r.User, t}], r, ref, &a.OwnLikely, &a.OwnPossible, nil)
 				if u := unknownWrites[t]; u != nil { // could be this user's
 					ignored := a.OwnLikely
-					newest(u, ref, r.T, &ignored, &a.OwnPossible, nil)
+					newest(u, r, ref, &ignored, &a.OwnPossible, nil)
 				}
 			}
 		}
@@ -350,7 +397,7 @@ func Run(h *history.History, ages []Ages, m lag.Model, p Policy) *Result {
 				}
 			}
 		}
-		stale := a.AnyPossible < behind
+		stale := Reaches(a.AnyPossible, behind)
 		res.Stale.add(a.AnyLikely < behind, stale)
 		q.Stale.add(a.AnyLikely < behind, stale)
 		if stale {
@@ -361,7 +408,8 @@ func Run(h *history.History, ages []Ages, m lag.Model, p Policy) *Result {
 		if stale && a.By >= 0 {
 			q.By[h.Writes[a.By].Query]++
 		}
-		if a.OwnPossible < behind {
+		// Waiting covers every write known to be the user's, whatever the clocks say.
+		if Reaches(a.OwnPossible, behind) && !(p.Name == "wait" && a.OwnPossible >= a.Gap) {
 			likely := a.OwnLikely < behind
 			res.Own.add(likely, true)
 			q.Own.add(likely, true)
@@ -403,7 +451,7 @@ func SmallestWindow(h *history.History, ages []Ages, m lag.Model, target float64
 			continue
 		}
 		movable++
-		if ages[i].OwnPossible < r.T-state {
+		if Reaches(ages[i].OwnPossible, r.T-state) {
 			gaps = append(gaps, ages[i].Gap)
 		}
 	}

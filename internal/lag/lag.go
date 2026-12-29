@@ -165,6 +165,11 @@ func Record(ctx context.Context, primaryDSN, replicaDSN string, every time.Durat
 		return nil, fmt.Errorf("primary: %w", err)
 	}
 	defer p.Close(bg)
+	p2, err := pgx.Connect(ctx, primaryDSN) // a connection serves one goroutine
+	if err != nil {
+		return nil, fmt.Errorf("primary: %w", err)
+	}
+	defer p2.Close(bg)
 	r, err := pgx.Connect(ctx, replicaDSN)
 	if err != nil {
 		return nil, fmt.Errorf("replica: %w", err)
@@ -216,18 +221,47 @@ func Record(ctx context.Context, primaryDSN, replicaDSN string, every time.Durat
 		mu <- struct{}{}
 		// The newest primary sample whose position the replica has reached.
 		i := sort.Search(len(hist), func(i int) bool { return hist[i].lsn > lsn })
-		if i == len(hist) && i > 0 {
-			tr.Add(t, t) // caught up with everything we know of
-		} else if i > 0 {
+		caughtUp := i == len(hist) && i > 0
+		if !caughtUp && i > 0 {
 			// The replica is somewhere between two samples of the primary.
 			a, b := hist[i-1], hist[i]
 			tr.Add(t, a.t+(b.t-a.t)*(lsn-a.lsn)/max(1, b.lsn-a.lsn))
 			hist = hist[i-1:]
 		}
 		<-mu
+		if caughtUp {
+			// The primary samples are too far apart to show a lag this small, so
+			// time one position from the primary to the replica.
+			if err := ping(ctx, p2, r, tr, every, now); err != nil && ctx.Err() == nil {
+				return tr, err
+			}
+		}
 		sleep(ctx, every)
 	}
 	return tr, nil
+}
+
+// ping asks the primary for its position, then asks the replica until it has got
+// there, or until the regular samples can take over.
+func ping(ctx context.Context, p, r *pgx.Conn, tr *Trace, patience time.Duration, now func() int64) error {
+	var target, lsn int64
+	before := now()
+	if err := p.QueryRow(ctx, "select (pg_current_wal_flush_lsn() - '0/0')::bigint").Scan(&target); err != nil {
+		return fmt.Errorf("primary: %w", err)
+	}
+	start := now()
+	for ctx.Err() == nil && now()-start < patience.Microseconds() {
+		ask := now()
+		if err := r.QueryRow(ctx, "select (coalesce(pg_last_wal_replay_lsn(), '0/0') - '0/0')::bigint").Scan(&lsn); err != nil {
+			return fmt.Errorf("replica: %w", err)
+		}
+		if lsn >= target {
+			// Both readings were taken at some point during their round trips.
+			tr.Add((ask+now())/2, (before+start)/2)
+			return nil
+		}
+	}
+	return nil
 }
 
 func sleep(ctx context.Context, d time.Duration) {

@@ -45,6 +45,9 @@ users would see old data?
 Run "stale-reads COMMAND -h" for the flags of a command.
 `
 
+// version is set by the release build.
+var version string
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -76,8 +79,8 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 	case "validate":
 		return validate(args[1:], out, errOut)
 	case "version", "--version":
-		v := "development build"
-		if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" {
+		v := version
+		if bi, ok := debug.ReadBuildInfo(); v == "" && ok {
 			v = bi.Main.Version
 		}
 		fmt.Fprintln(out, "stale-reads", v)

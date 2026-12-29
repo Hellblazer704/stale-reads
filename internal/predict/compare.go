@@ -106,7 +106,11 @@ func Compare(h *history.History, obs []proxy.Observation, m lag.Model, minReads 
 			}
 			return 0
 		}
-		for i, p := range []float64{keys[best].Expected(behind), yes(keys[best].AnyLikely), yes(keys[best].AnyPossible),
+		high := 0.0
+		if Reaches(keys[best].AnyPossible, behind) {
+			high = 1
+		}
+		for i, p := range []float64{keys[best].Expected(behind), yes(keys[best].AnyLikely), high,
 			yes(tables[best].AnyLikely), yes(any[best].AnyLikely)} {
 			q.pred[i] += p
 			c.Scores[i].Predicted += p

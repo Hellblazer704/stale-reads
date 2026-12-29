@@ -53,8 +53,9 @@ type PolicyRow struct {
 type SweepRow struct {
 	LagMS      float64 `json:"lag_ms"`
 	Stale      Span    `json:"stale"`
+	Expected   float64 `json:"stale_expected"`
 	OwnMissing Span    `json:"own_write_missing"`
-	WindowMS   float64 `json:"sticky_window_ms"`
+	WindowMS   float64 `json:"sticky_window_ms"` // -1 when no window works
 }
 
 // QueryRow is one query under "move everything".
@@ -139,7 +140,7 @@ func Build(h *history.History, st pglog.Stats, m lag.Model, opt Options) (*Repor
 	r.Policies = append(r.Policies, row(predict.Run(h, ages, m, predict.Policy{Name: "wait"})))
 	for _, l := range lags {
 		res := predict.Run(h, ages, l, predict.Policy{Name: "all"})
-		s := SweepRow{LagMS: float64(l) / 1000, Stale: span(res.Stale, res.Moved), OwnMissing: span(res.Own, res.Moved), WindowMS: -1}
+		s := SweepRow{LagMS: float64(l) / 1000, Stale: span(res.Stale, res.Moved), Expected: res.Expected / float64(max(1, res.Moved)), OwnMissing: span(res.Own, res.Moved), WindowMS: -1}
 		if w, ok := predict.SmallestWindow(h, ages, l, opt.Target); ok {
 			s.WindowMS = float64(w) / 1000
 		}
@@ -328,7 +329,7 @@ func (r *Report) WriteText(w io.Writer, top int) error {
 		if s.WindowMS >= 0 {
 			win = msText(s.WindowMS)
 		}
-		fmt.Fprintf(t, "%s\t%s\t%s\t%s\n", msText(s.LagMS), s.OwnMissing, s.Stale, win)
+		fmt.Fprintf(t, "%s\t%s\t%s\t%s\n", msText(s.LagMS), s.OwnMissing, estimate(s.Expected, s.Stale), win)
 	}
 	t.Flush()
 	fmt.Fprintf(w, "\nQueries by time (all reads moved):\n")

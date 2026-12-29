@@ -309,8 +309,8 @@ func TestPolicyProperties(t *testing.T) {
 				t.Fatalf("seed %d: more lag, fewer stale reads: %v after %v", seed, all.Stale, last)
 			}
 			last = all.Stale
-			if r := outcome(h, l, Policy{Name: "sticky", Window: l * ms}); r.Own.High != 0 {
-				t.Fatalf("seed %d: a window as long as the lag left %v own stale reads", seed, r.Own)
+			if r := outcome(h, l, Policy{Name: "sticky", Window: l*ms + Tick}); r.Own.High != 0 {
+				t.Fatalf("seed %d: a window of the lag plus a tick left %v own stale reads", seed, r.Own)
 			}
 			if r := outcome(h, l, Policy{Name: "wait"}); r.Own.High != 0 || r.Moved != r.Movable {
 				t.Fatalf("seed %d: waiting left %v", seed, r.Own)
