@@ -134,6 +134,9 @@ const maxMaybe = 40
 // replica that is behind, allowing for the resolution of the log.
 func Reaches(age, behind int64) bool { return behind > 0 && age != Never && age-Tick < behind }
 
+// Surely reports whether it is missing however the two times were rounded.
+func Surely(age, behind int64) bool { return age != Never && age+Tick <= behind }
+
 // within is the probability that a write of the given age is missing from a
 // replica that is behind. The age is a difference of two rounded times. A write
 // that the log puts before the read is taken to be before it: requests follow
@@ -398,8 +401,8 @@ func Run(h *history.History, ages []Ages, m lag.Model, p Policy) *Result {
 			}
 		}
 		stale := Reaches(a.AnyPossible, behind)
-		res.Stale.add(a.AnyLikely < behind, stale)
-		q.Stale.add(a.AnyLikely < behind, stale)
+		res.Stale.add(Surely(a.AnyLikely, behind), stale)
+		q.Stale.add(Surely(a.AnyLikely, behind), stale)
 		if stale {
 			e := a.Expected(behind)
 			res.Expected += e
@@ -410,7 +413,7 @@ func Run(h *history.History, ages []Ages, m lag.Model, p Policy) *Result {
 		}
 		// Waiting covers every write known to be the user's, whatever the clocks say.
 		if Reaches(a.OwnPossible, behind) && !(p.Name == "wait" && a.OwnPossible >= a.Gap) {
-			likely := a.OwnLikely < behind
+			likely := Surely(a.OwnLikely, behind)
 			res.Own.add(likely, true)
 			q.Own.add(likely, true)
 			usersHigh[r.User] = true
@@ -425,7 +428,7 @@ func Run(h *history.History, ages []Ages, m lag.Model, p Policy) *Result {
 		}
 		if stale && r.User != history.Unknown {
 			if seen, ok := onPrimary[k]; ok {
-				res.Backwards.add(seen >= r.T-a.AnyLikely && a.AnyLikely < behind, seen >= r.T-a.AnyPossible)
+				res.Backwards.add(seen >= r.T-a.AnyLikely && Surely(a.AnyLikely, behind), seen >= r.T-a.AnyPossible)
 			}
 		}
 	}

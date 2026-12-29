@@ -21,7 +21,7 @@ svg{display:block;max-width:100%;height:auto}svg text{fill:var(--ink);font:13px 
 <div class="scroll"><table><tr><th>Policy</th><th>Time moved</th><th>Miss own write</th><th>Went backwards</th><th>Differ from primary</th></tr>
 {{range .Policies}}<tr><td>{{.Label}}</td><td>{{pct .MovedTime}}</td><td>{{.OwnMissing}}</td><td>{{.Backwards}}</td><td>{{est .Expected .Stale}}</td></tr>
 {{end}}</table></div>
-<p class="soft">A range runs from the conflicts the log proves to those it cannot rule out. "Went backwards" means the user had already seen the newer answer.</p>
+<p class="soft">Shares are of all movable reads, so policies can be compared. A range runs from the conflicts the log proves to those it cannot rule out. "Went backwards" means the user had already seen the newer answer.</p>
 
 <h2>What if the lag were different?</h2>
 <svg viewBox="0 0 760 {{iadd (y (len .Sweep)) 8}}" width="760" role="img" aria-label="Share of moved reads that return old data, by replica lag">

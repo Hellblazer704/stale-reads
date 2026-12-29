@@ -106,11 +106,14 @@ func Compare(h *history.History, obs []proxy.Observation, m lag.Model, minReads 
 			}
 			return 0
 		}
-		high := 0.0
+		low, high := 0.0, 0.0
+		if Surely(keys[best].AnyLikely, behind) {
+			low = 1
+		}
 		if Reaches(keys[best].AnyPossible, behind) {
 			high = 1
 		}
-		for i, p := range []float64{keys[best].Expected(behind), yes(keys[best].AnyLikely), high,
+		for i, p := range []float64{keys[best].Expected(behind), low, high,
 			yes(tables[best].AnyLikely), yes(any[best].AnyLikely)} {
 			q.pred[i] += p
 			c.Scores[i].Predicted += p

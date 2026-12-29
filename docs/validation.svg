@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 472" width="760" height="472" role="img" aria-label="Predicted and real share of stale reads in 14 runs" font-family="system-ui,sans-serif" font-size="13">
+<rect width="760" height="472" fill="#fff"/>
+<path d="M190 14v14" stroke="#191919" stroke-width="3"/><text x="201" y="25.5" fill="#191919">really stale</text>
+<circle cx="310" cy="21" r="5" fill="#257de0"/><text x="321" y="25.5" fill="#191919">stale-reads estimate</text>
+<circle cx="480" cy="21" r="5" fill="#f47230"/><text x="491" y="25.5" fill="#191919">same table written (baseline)</text>
+<path d="M190 52V434" stroke="#e3e3e3"/><text x="190" y="452" text-anchor="middle" fill="#666">0%</text>
+<path d="M320.0 52V434" stroke="#e3e3e3"/><text x="320.0" y="452" text-anchor="middle" fill="#666">25%</text>
+<path d="M450.0 52V434" stroke="#e3e3e3"/><text x="450.0" y="452" text-anchor="middle" fill="#666">50%</text>
+<path d="M580.0 52V434" stroke="#e3e3e3"/><text x="580.0" y="452" text-anchor="middle" fill="#666">75%</text>
+<path d="M710 52V434" stroke="#e3e3e3"/><text x="710" y="452" text-anchor="middle" fill="#666">100%</text>
+<text x="176" y="72.5" text-anchor="end" fill="#191919">gitea, no delay</text>
+<circle cx="190.6" cy="68" r="5" fill="#f47230" stroke="#fff" stroke-width="1.5"/>
+<circle cx="190.2" cy="68" r="5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<path d="M190.1 59v18" stroke="#191919" stroke-width="3"/>
+<text x="176" y="98.5" text-anchor="end" fill="#191919">gitea, 50ms</text>
+<circle cx="234.4" cy="94" r="5" fill="#f47230" stroke="#fff" stroke-width="1.5"/>
+<circle cx="196.3" cy="94" r="5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<path d="M197.6 85v18" stroke="#191919" stroke-width="3"/>
+<text x="176" y="124.5" text-anchor="end" fill="#191919">gitea, 200ms</text>
+<circle cx="323.0" cy="120" r="5" fill="#f47230" stroke="#fff" stroke-width="1.5"/>
+<circle cx="217.9" cy="120" r="5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<path d="M221.1 111v18" stroke="#191919" stroke-width="3"/>
+<text x="176" y="150.5" text-anchor="end" fill="#191919">gitea, 1s</text>
+<circle cx="418.9" cy="146" r="5" fill="#f47230" stroke="#fff" stroke-width="1.5"/>
+<circle cx="269.5" cy="146" r="5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<path d="M273.6 137v18" stroke="#191919" stroke-width="3"/>
+<text x="176" y="176.5" text-anchor="end" fill="#191919">miniflux, no delay</text>
+<circle cx="256.1" cy="172" r="5" fill="#f47230" stroke="#fff" stroke-width="1.5"/>
+<circle cx="191.4" cy="172" r="5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<path d="M190.3 163v18" stroke="#191919" stroke-width="3"/>
+<text x="176" y="202.5" text-anchor="end" fill="#191919">miniflux, 50ms</text>
+<circle cx="641.7" cy="198" r="5" fill="#f47230" stroke="#fff" stroke-width="1.5"/>
+<circle cx="283.7" cy="198" r="5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<path d="M306.2 189v18" stroke="#191919" stroke-width="3"/>
+<text x="176" y="228.5" text-anchor="end" fill="#191919">miniflux, 200ms</text>
+<circle cx="679.1" cy="224" r="5" fill="#f47230" stroke="#fff" stroke-width="1.5"/>
+<circle cx="351.3" cy="224" r="5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<path d="M351.7 215v18" stroke="#191919" stroke-width="3"/>
+<text x="176" y="254.5" text-anchor="end" fill="#191919">miniflux, 1s</text>
+<circle cx="699.2" cy="250" r="5" fill="#f47230" stroke="#fff" stroke-width="1.5"/>
+<circle cx="397.4" cy="250" r="5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<path d="M398.5 241v18" stroke="#191919" stroke-width="3"/>
+<text x="176" y="280.5" text-anchor="end" fill="#191919">shop, bursts</text>
+<circle cx="331.7" cy="276" r="5" fill="#f47230" stroke="#fff" stroke-width="1.5"/>
+<circle cx="252.9" cy="276" r="5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<path d="M289.3 267v18" stroke="#191919" stroke-width="3"/>
+<text x="176" y="306.5" text-anchor="end" fill="#191919">shop, bursts</text>
+<circle cx="408.5" cy="302" r="5" fill="#f47230" stroke="#fff" stroke-width="1.5"/>
+<circle cx="326.4" cy="302" r="5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<path d="M335.4 293v18" stroke="#191919" stroke-width="3"/>
+<text x="176" y="332.5" text-anchor="end" fill="#191919">shop, 50ms</text>
+<circle cx="708.4" cy="328" r="5" fill="#f47230" stroke="#fff" stroke-width="1.5"/>
+<circle cx="411.1" cy="328" r="5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<path d="M407.2 319v18" stroke="#191919" stroke-width="3"/>
+<text x="176" y="358.5" text-anchor="end" fill="#191919">shop, 50ms</text>
+<circle cx="684.2" cy="354" r="5" fill="#f47230" stroke="#fff" stroke-width="1.5"/>
+<circle cx="446.2" cy="354" r="5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<path d="M447.3 345v18" stroke="#191919" stroke-width="3"/>
+<text x="176" y="384.5" text-anchor="end" fill="#191919">shop, 500ms</text>
+<circle cx="709.8" cy="380" r="5" fill="#f47230" stroke="#fff" stroke-width="1.5"/>
+<circle cx="534.5" cy="380" r="5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<path d="M524.9 371v18" stroke="#191919" stroke-width="3"/>
+<text x="176" y="410.5" text-anchor="end" fill="#191919">shop, 500ms</text>
+<circle cx="709.8" cy="406" r="5" fill="#f47230" stroke="#fff" stroke-width="1.5"/>
+<circle cx="465.0" cy="406" r="5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<path d="M450.8 397v18" stroke="#191919" stroke-width="3"/>
+</svg>

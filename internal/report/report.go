@@ -38,7 +38,7 @@ type PolicyRow struct {
 	WindowMS     float64 `json:"window_ms,omitempty"`
 	MovedReads   float64 `json:"moved_reads"` // share of all reads
 	MovedTime    float64 `json:"moved_time"`  // share of all statement time
-	Stale        Span    `json:"stale"`       // shares of moved reads
+	Stale        Span    `json:"stale"`       // shares of the movable reads, whether this policy moves them or not
 	Expected     float64 `json:"stale_expected"`
 	OwnMissing   Span    `json:"own_write_missing"`
 	Backwards    Span    `json:"went_backwards"`
@@ -163,7 +163,7 @@ func Build(h *history.History, st pglog.Stats, m lag.Model, opt Options) (*Repor
 func row(x *predict.Result) PolicyRow {
 	return PolicyRow{Name: x.Policy.Name, WindowMS: float64(x.Policy.Window) / 1000,
 		MovedReads: share(x.Moved, x.Reads), MovedTime: float64(x.MovedCost) / float64(max(1, x.TotalCost)),
-		Stale: span(x.Stale, x.Moved), Expected: x.Expected / float64(max(1, x.Moved)), OwnMissing: span(x.Own, x.Moved), Backwards: span(x.Backwards, x.Moved),
+		Stale: span(x.Stale, x.Movable), Expected: x.Expected / float64(max(1, x.Movable)), OwnMissing: span(x.Own, x.Movable), Backwards: span(x.Backwards, x.Movable),
 		UsersLow: x.UsersOwn.Low, UsersHigh: x.UsersOwn.High,
 		Waits: share(x.Waits, x.Moved), WaitMedianMS: float64(x.WaitMedian) / 1000, WaitP99MS: float64(x.WaitP99) / 1000}
 }
@@ -302,6 +302,7 @@ func (r *Report) WriteText(w io.Writer, top int) error {
 	fmt.Fprintf(w, "%d statements over %s, replica lag %s\n", r.Statements, dur(int64(r.Seconds*1e6)), r.Lag)
 	fmt.Fprintf(w, "%d of %d reads (%s) could run on a replica\n\n", r.Movable, r.Judged, pct(share(r.Movable, r.Judged)))
 	t := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(t, "\t\tshare of the movable reads that")
 	fmt.Fprintln(t, "POLICY\tTIME MOVED\tMISS OWN WRITE\tWENT BACKWARDS\tDIFFER FROM PRIMARY\tUSERS HIT")
 	for _, p := range r.Policies {
 		users := fmt.Sprintf("%d", p.UsersHigh)
