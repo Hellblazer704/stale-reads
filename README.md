@@ -5,7 +5,7 @@ Answers from your own PostgreSQL query log, before you add the replica.
 
 [![ci](https://github.com/Hellblazer704/stale-reads/actions/workflows/ci.yml/badge.svg)](https://github.com/Hellblazer704/stale-reads/actions/workflows/ci.yml)
 
-![Predicted and real share of stale reads in 14 runs](docs/validation.svg)
+![Predicted and real share of stale reads in 18 runs](docs/validation.svg)
 
 *Each row is one run against a real primary and a real replica. Every read ran on both, and the
 black mark is how often the answers differed. [All numbers](docs/results.md).*
@@ -62,33 +62,33 @@ This is Gitea 1.27.3 with ten busy users for half a minute, assuming a replica 2
 not told apart here, so it is the worst case:
 
 ```text
-51911 statements over 30.878s, replica lag constant 200ms
-37888 of 47384 reads (80.0%) could run on a replica
+52033 statements over 30.864s, replica lag constant 200ms
+37928 of 47548 reads (79.8%) could run on a replica
 
                                                  share of the movable reads that
 POLICY                               TIME MOVED  MISS OWN WRITE  WENT BACKWARDS  DIFFER FROM PRIMARY           USERS HIT
-move every read                      83.3%       4.75% to 11.8%  0%              about 5.67% (4.75% to 11.8%)  ?
-stick to primary 41ms after a write  7.90%       0.04% to 0.08%  0.04% to 0.05%  about 0.05% (0.04% to 0.08%)  ?
-wait for own write (LSN)             83.3%       0%              0%              about 0.22% (0% to 1.11%)     ?
+move every read                      82.6%       4.12% to 11.5%  0.40% to 2.13%  about 5.36% (4.12% to 11.5%)  ?
+stick to primary 34ms after a write  8.27%       0.03% to 0.10%  0.03% to 0.08%  about 0.05% (0.03% to 0.10%)  ?
+wait for own write (LSN)             82.6%       0%              0%              about 0.21% (0% to 1.07%)     ?
 
 Waiting: 12.2% to 98.7% of moved reads find the replica behind (low if each user sends one request at a time). The first read after a write waits 200ms (median), 200ms (99th percentile).
 
 If the lag were constant, moving every read:
-LAG    MISS OWN WRITE   DIFFER FROM PRIMARY            STICKY WINDOW FOR 0.10%
-1ms    <0.01% to 0.40%  about 0.06% (<0.01% to 0.40%)  2ms
-10ms   0.48% to 1.26%   about 0.55% (0.48% to 1.26%)   8ms
-100ms  2.50% to 6.92%   about 3.00% (2.50% to 6.92%)   34ms
-1s     11.8% to 25.0%   about 15.4% (11.8% to 25.0%)   57ms
-5s     27.2% to 40.7%   about 33.4% (27.2% to 40.7%)   60ms
+LAG    MISS OWN WRITE  DIFFER FROM PRIMARY           STICKY WINDOW FOR 0.10%
+1ms    0.01% to 0.42%  about 0.06% (0.01% to 0.42%)  2ms
+10ms   0.45% to 1.20%  about 0.50% (0.45% to 1.20%)  8ms
+100ms  2.22% to 6.92%  about 2.81% (2.22% to 6.92%)  31ms
+1s     10.6% to 24.6%  about 15.0% (10.6% to 24.6%)  47ms
+5s     22.8% to 38.5%  about 30.7% (22.8% to 38.5%)  50ms
 
 Queries by time (all reads moved):
 VERDICT     TIME   READS  MISS OWN WRITE  QUERY                                                                   WHY
-stick 43ms  10.8%  5915   5.04% to 5.13%  636912bccb6eb5a3 user                                                   users would miss their own writes
-move        6.23%  232    0%              dfd5fed83e56ed37 information_schema.columns,pg_attrdef,pg_attribute...  own writes are visible
-stick 71ms  5.71%  1295   3.86% to 50.0%  6963f417e5cec9af access_token                                           users would miss their own writes
-stick 60ms  4.92%  2614   17.5% to 17.6%  487b878fb47788e7 repository                                             users would miss their own writes
-move        4.53%  2160   0%              64dc85793900d4c8 project,project_issue                                  own writes are visible
-move        4.44%  2160   0%              dd89c52a6e4c43f3 issue_label,label
+stick 36ms  10.7%  6014   4.29% to 4.43%  636912bccb6eb5a3 user                                                   users would miss their own writes
+move        5.87%  232    0%              dfd5fed83e56ed37 information_schema.columns,pg_attrdef,pg_attribute...  own writes are visible
+stick 50ms  5.54%  1330   3.68% to 48.6%  6963f417e5cec9af access_token                                           users would miss their own writes
+stick 53ms  5.12%  2576   17.0% to 17.1%  487b878fb47788e7 repository                                             users would miss their own writes
+move        4.75%  2205   0%              dd89c52a6e4c43f3 issue_label,label                                      own writes are visible
+stick 32ms  4.57%  1203   0% to 64.0%     8588b882962aa64b repository                                             users would miss their own writes
 ```
 
 ## Usage
@@ -120,18 +120,18 @@ stale-reads validate --catalog catalog.json --observed observed.csv --lag-trace 
 
 ## Does it work?
 
-14 runs of [Miniflux](https://miniflux.app) 2.3.7, [Gitea](https://about.gitea.com) 1.27.3 and a small
-shop written for this project, with replica delays from none to one second. Every movable read ran on
-both servers: 273,844 comparisons, of which 51,241 really differed.
+18 runs of [Miniflux](https://miniflux.app) 2.3.7, [Gitea](https://about.gitea.com) 1.27.3,
+[MLflow](https://mlflow.org) 3.19.0 and a small shop written for this project, with replica delays from none to one second. Every
+movable read ran on both servers: 356,519 comparisons, of which 71,588 really differed.
 
 | Predictor | Whole run: mean / worst error | Single query: mean / worst error |
 |---|---|---|
-| **stale-reads** | **1.5 / 7.0** points | **2.0 / 57.4** points |
-| "was the same table written within the lag?" | 33.1 / 64.5 | 23.2 / 100 |
-| "was anything written within the lag?" | 52.2 / 94.2 | 60.7 / 100 |
+| **stale-reads** | **1.1 / 4.7** points | **1.7 / 51.4** points |
+| "was the same table written within the lag?" | 28.2 / 66.8 | 23.5 / 100 |
+| "was anything written within the lag?" | 49.5 / 95.7 | 61.1 / 100 |
 
-(Percentage points of stale reads.) 1.5% of the stale reads fell outside the predicted range, most of them in
-the runs with no added delay. The machine was a cloud VM with 4 vCPUs (Intel Xeon at 2.30 GHz) and 15 GB of memory, running
+(Percentage points of stale reads.) 2.6% of the stale reads fell outside the predicted range, most of them in
+one run with write bursts and no added delay. The machine was a cloud VM with 4 vCPUs (Intel Xeon at 2.30 GHz) and 15 GB of memory, running
 PostgreSQL 16.16, with both servers, the application and the load generator on it. The seeds of these runs were not used
 during development. Details and commands: [docs/results.md](docs/results.md).
 
@@ -140,15 +140,15 @@ covers one thing: whether an answer differs from the primary's.
 
 The policies were checked separately, with a small application and a real router, predicting from a log made
 before the replica was used. Over three delays, the shares of reads that miss the user's own write or go backwards were at
-most 0.53 points outside the predicted range, and the advised sticky window met its 0.1% target each time. The share of
-reads that wait was predicted 2.6 to 4.3 points too high even at the low end (17% to 21%, against 14% to 17%
-measured). That application names every row by its key, so this is an easy case
+most 1.0 points outside the predicted range, and the advised sticky window met its 0.1% target each time. The share of
+reads that wait was predicted 2.9 to 4.3 points too high even at the low end (17% to 20%, against 15% to 17%
+measured). That application names its rows by their keys, so this is an easy case
 ([details](docs/results.md#routing-policies-against-a-live-router)). Where the tool fails:
 
-- **`ORDER BY ... LIMIT` over a wide filter.** It counts every matching row, though only the first
-  few are shown, so the estimate is too high.
-- **Joins, `OR` and access-control subqueries whose rows the log cannot place.** The worst single-query
-  errors come from these.
+- **`ORDER BY ... LIMIT`.** The log does not say which rows made the list, so the tool goes by how many could have. If people mostly
+  work on the rows at the top, the estimate is too low: 51% against 90% for one MLflow query.
+- **Joins, `OR` and access-control subqueries whose rows the log cannot place.** Here the estimate is usually too high. The worst
+  single-query error, 51 points, is one of these.
 - **Lag below about a millisecond.** PostgreSQL logs whole milliseconds, so a read that follows a
   write immediately is a toss-up. In the runs with no added delay the range missed more stale reads
   than in the others.
@@ -180,7 +180,7 @@ the way.
 ## Trade-offs
 
 - **A range instead of one number.** The log often cannot say which row a filter means. The low end
-  needs proof of a conflict; the high end includes everything that cannot be ruled out.
+  counts writes that match the read's row or all of its filters; the high end includes everything that cannot be ruled out.
 - **Safe verdicts use the high end.** A query is only marked *move* if even the pessimistic count
   meets the target.
 - **Everything stays in memory**, which suits short windows of full logging.

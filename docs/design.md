@@ -34,16 +34,25 @@ The rule is one-sided: say "no conflict" only when it is certain.
 | Both fix the same column to different values | no conflict |
 | The UPDATE gives a column the value it already had | that column did not change |
 | An INSERT, and the read's key was already in use | no conflict |
-| All of the read's filters are matched, or its unique key is | likely |
+| `INSERT ... ON CONFLICT` | the row was inserted or was there: likely only if both would conflict |
+| The read's unique key is matched | likely |
+| All of its filters are matched, and no LIMIT, join or subquery could hide the row | likely |
 | Anything else on the same table | possible |
 
 Equalities travel along joins, so `carts.product_id = products.id AND products.id = 5` also
 pins `carts.product_id`. For a LEFT JOIN they travel in one direction only.
 
-*Likely* conflicts make the low end of a range, *likely or possible* the high end. For the best
+An upsert deserves a word. `INSERT ... ON CONFLICT (email) DO UPDATE SET name = ...` changes the name of a row that
+other queries may look up by `id`, and the statement never mentions that id. It is kept as both an insert and
+an update. For the estimate, a key the log has upserted before counts as an update, any other as one or the other
+with equal odds.
+
+*Likely* conflicts make the low end of a range, *likely or possible* the high end. Likely is not proof: a write can match a
+row by its key and still leave the answer as it was. For the best
 estimate, a possible conflict gets a probability from the planner's statistics: a filter on a
 column with 50 distinct values matches one row in 50. Writes of one transaction count once,
-since they tend to hit or miss together.
+since they tend to hit or miss together. Under a LIMIT, an updated row counts by the share of the matching rows
+that the limit shows. A new row, or one that just got a new value in the column of a descending sort, is taken to come first.
 
 The fourth row of the table matters more than it looks. Object-relational mappers save whole
 rows, so without it every save would appear to change every column.
@@ -56,6 +65,16 @@ rows, so without it every save would appear to change every column.
 - **What views, triggers and cascades do.** The catalog file supplies that. Trigger functions are
   searched for table names; dynamic SQL defeats this and is reported.
 - **Which row an unmatched filter means.** That is why there is a range.
+
+- **Whether an UPDATE found its row.** An `UPDATE ... WHERE id = 5 AND version = 3` that matches nothing looks like one that did. If the same
+  values are then written again, the second write is wrongly taken to change nothing.
+
+## Going backwards
+
+A user goes backwards when a replica lacks a write whose effect that user has already seen. The two reads need not be the same
+query: a list shows the new row, and the page behind it the old one. So the tool remembers, for each user, which writes were visible
+in the reads that ran on the primary, and checks a moved read against those. Reads in transactions that write always run on the
+primary, so this can happen even when every other read moves.
 
 ## Finding out what really happens
 

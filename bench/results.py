@@ -22,7 +22,7 @@ def main(out, svg):
         fixed = p.replace(".trace.json", ".fixed.json")
         f = load(fixed) if os.path.exists(fixed) and os.path.getsize(fixed) else None
         runs.append((app, delay.replace("0-burst", "none, bursts").replace("0", "none") if delay.startswith("0") else delay, seed, d, f))
-    apps = {"gitea": 0, "miniflux": 1, "shop": 2}
+    apps = {"gitea": 0, "miniflux": 1, "mlflow": 2, "shop": 3}
     order = {"none": 0, "none, bursts": 0, "50ms": 1, "200ms": 2, "500ms": 3, "1s": 4}
     runs.sort(key=lambda r: (apps[r[0]], order[r[1]], r[2]))
     pc = lambda x: f"{100 * x:.1f}%"

@@ -15,8 +15,8 @@ replica that ran every read a second time.
 ## Column names do most of the work
 
 The obvious test is "was the same table written recently?". On busy applications the answer is
-nearly always yes. That baseline said 60% of reads would be stale where 26%
-really were, averaged over the 14 runs.
+nearly always yes. That baseline said 52% of reads would be stale where 24%
+really were, averaged over the 18 runs.
 
 Two cheap checks remove most of the false alarms: does the UPDATE set a column the read looks at,
 and do both name the same column with different values? PostgreSQL's own parser makes both practical.
@@ -63,6 +63,13 @@ The tool had taken every read within 200 ms of a write to be a waiting read. But
 the first one sends the next request later, and by then the replica has caught up. A log shows the
 traffic as it was, and a policy that blocks people changes it. The report now gives both cases, one request
 at a time and many side by side. Even so it is a few points high.
+
+## Two statements in one
+
+The random tests had no `INSERT ... ON CONFLICT DO UPDATE`, and in the test applications such rows were read back by the same key. The tool treated it as an insert. For a
+query that finds the same row by another key, it then reasoned that an existing row cannot be the inserted one, and
+reported no conflict. In a small test with 30 people, saved by email and read by id, 84% of those reads were stale and the estimate was 0.5%. An
+upsert is now both an insert and an update, and the random tests include them.
 
 ## A sticky window that never ends
 
