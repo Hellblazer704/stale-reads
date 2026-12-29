@@ -157,9 +157,101 @@ func TestRepeatedValuesAreNotChanges(t *testing.T) {
 	}
 }
 
+// An upsert changes a row that may be found by a key it does not mention.
+func TestUpserts(t *testing.T) {
+	opt := history.Options{Catalog: &catalog.Catalog{Unique: map[string][]string{"p": {"id", "email"}}, Serial: map[string][]string{"p": {"id"}}}}
+	put := "insert into p(email,name) values ('a','x') on conflict (email) do update set name=excluded.name"
+	for _, c := range []struct {
+		write, read string
+		want        Range
+	}{
+		{put, "select name from p where email='a'", Range{1, 1}},
+		{put, "select name from p where email='b'", Range{}},
+		{put, "select name from p where id=1", Range{0, 1}},
+		{put, "select count(*) from p", Range{0, 1}},
+		{"insert into p(email,name) values ('a','x') on conflict (email) do nothing", "select name from p where email='a'", Range{0, 1}},
+		{"insert into p(email,name) values ('a','x') on conflict (email) do nothing", "select name from p where id=1", Range{}},
+	} {
+		h := build(t, script([3]any{0, "a", "select name from p where id=1"}, [3]any{200, "a", c.write}, [3]any{210, "a", c.read}), opt)
+		if r := outcome(h, 100, Policy{Name: "all"}); r.Stale != c.want {
+			t.Errorf("%s; %s: %v, want %v", c.write, c.read, r.Stale, c.want)
+		}
+	}
+	// The upsert changed the name in between, so giving the old one again is a change.
+	h := build(t, script(
+		[3]any{0, "a", "update p set name='y' where id=1"},
+		[3]any{200, "a", put},
+		[3]any{400, "a", "update p set name='y' where id=1"},
+		[3]any{410, "a", "select name from p where id=1"},
+	), opt)
+	if r := outcome(h, 100, Policy{Name: "all"}); r.Stale != (Range{1, 1}) {
+		t.Errorf("after an upsert: %v", r.Stale)
+	}
+}
+
+// Rows that a LIMIT, a join or a subquery may hide are no proof of a stale answer.
+func TestHiddenRowsAreOnlyPossible(t *testing.T) {
+	opt := history.Options{Catalog: &catalog.Catalog{Unique: map[string][]string{"r": {"id"}, "x": {"id"}},
+		Rows: map[string]float64{"r": 100}, Distinct: map[string]map[string]float64{"r": {"x_id": 10}}}}
+	for _, c := range []struct {
+		write, read string
+		stale       Range
+		odds        float64
+	}{
+		{"update r set v=1 where id=7 and x_id=1", "select v from r where x_id=1", Range{1, 1}, 1},
+		{"update r set v=1 where id=7 and x_id=1", "select v from r where x_id=1 order by v2 limit 2", Range{0, 1}, 0.2},
+		{"update r set v=1 where id=7 and x_id=1", "select v from r where x_id=1 order by v desc limit 2", Range{0, 1}, 1},
+		{"insert into r(id,x_id) values (7,1)", "select v from r where x_id=1 order by id desc limit 2", Range{0, 1}, 1},
+		{"update r set v=1 where id=7 and x_id=1", "select count(v) from r where x_id=1 limit 1", Range{1, 1}, 1},
+		{"update r set v=1 where id=7", "select v from r where id=7 limit 1", Range{1, 1}, 1},
+		{"insert into r(id,x_id) values (7,1)", "select r.v from r join x on x.id=r.x_id where r.x_id=1", Range{1, 1}, 1},
+		{"insert into r(id,x_id) values (7,1)", "select r.v from r join (select r_id from m where val<3) s on s.r_id=r.id where r.x_id=1", Range{0, 1}, 0},
+		{"insert into m(r_id,val) values (8,1)", "select r.v from r join (select r_id from m where val<3) s on s.r_id=r.id where r.id=7", Range{}, 0},
+	} {
+		h := build(t, script([3]any{200, "a", c.write}, [3]any{210, "a", c.read}), opt)
+		r := outcome(h, 100, Policy{Name: "all"})
+		if r.Stale != c.stale || r.Expected < c.odds-0.001 || r.Expected > c.odds+0.001 {
+			t.Errorf("%s; %s: %v about %.2f, want %v about %.2f", c.write, c.read, r.Stale, r.Expected, c.stale, c.odds)
+		}
+	}
+}
+
+// A user can go backwards without repeating a query: a list shows the new row, then
+// a page with that row alone shows the old one.
+func TestBackwardsAcrossQueries(t *testing.T) {
+	for _, c := range []struct {
+		first, second string
+		want          Range
+	}{
+		{"select slot, v from t where u=1", "select v from t where u=1 and slot=2", Range{1, 1}},
+		{"select v from t where u=1 and slot=2", "select slot, v from t where u=1", Range{1, 1}},
+		{"select v from t where slot=2", "select v from t where u=1", Range{1, 1}},
+		{"select v from t where u=1 and slot=3", "select v from t where u=1 and slot=2", Range{}},
+		{"select slot from t where u=1", "select v from t where u=1 and slot=2", Range{}}, // the first did not show v
+	} {
+		h := build(t, script(
+			[3]any{0, "a", "update t set v=1 where u=1 and slot=2"},
+			[3]any{10, "a", c.first},
+			[3]any{60, "a", c.second},
+		), history.Options{Identity: "session"})
+		if r := outcome(h, 100, Policy{Name: "sticky", Window: 50 * ms}); r.Backwards != c.want {
+			t.Errorf("%s; %s: %v, want %v", c.first, c.second, r.Backwards, c.want)
+		}
+	}
+	// A transaction that writes reads on the primary under every policy.
+	h := build(t, script(
+		[3]any{0, "b", "update t set v=1 where id=1"},
+		[3]any{10, "a", "begin"}, [3]any{11, "a", "select v from t where id=1"}, [3]any{12, "a", "update z set v=1 where id=1"}, [3]any{13, "a", "commit"},
+		[3]any{60, "a", "select v from t where id=1"},
+	), history.Options{Identity: "session"})
+	if r := outcome(h, 100, Policy{Name: "all"}); r.Backwards != (Range{1, 1}) {
+		t.Errorf("after a transaction: %v", r.Backwards)
+	}
+}
+
 // A table small enough to replay by hand. Every version is kept, so the test
 // knows what a replica would really answer.
-type row struct{ id, g, v, w int }
+type row struct{ id, g, v, w, e int } // e is a second unique key
 
 type world struct {
 	times []int64
@@ -179,7 +271,7 @@ func TestNeverMissesAStaleRead(t *testing.T) {
 		rng := rand.New(rand.NewPCG(seed, 5))
 		w := &world{times: []int64{-1 << 60}, state: []map[int]row{{}}}
 		for i := 1; i <= 6; i++ {
-			w.state[0][i] = row{i, i % 3, 0, 0}
+			w.state[0][i] = row{i, i % 3, 0, 0, i}
 		}
 		type query struct {
 			sql string
@@ -202,7 +294,7 @@ func TestNeverMissesAStaleRead(t *testing.T) {
 		}
 		for n := 0; n < 120; n++ {
 			now += int64(1+rng.IntN(20)) * ms
-			id, g, v := 1+rng.IntN(8), rng.IntN(3), rng.IntN(4)
+			id, g, v := 1+rng.IntN(next-1), rng.IntN(3), rng.IntN(4)
 			cur := w.state[len(w.state)-1]
 			change := func(sql string, f func(map[int]row)) {
 				m := map[int]row{}
@@ -217,9 +309,9 @@ func TestNeverMissesAStaleRead(t *testing.T) {
 				reads, at = append(reads, query{sql, f}), append(at, now)
 				entries = append(entries, pglog.Entry{T: now, HasDur: true, Session: "s", SQL: sql})
 			}
-			switch rng.IntN(10) {
+			switch rng.IntN(16) {
 			case 0:
-				change(fmt.Sprintf("insert into t(id,g,v,w) values (%d,%d,%d,0)", next, g, v), func(m map[int]row) { m[next] = row{next, g, v, 0} })
+				change(fmt.Sprintf("insert into t(id,g,v,w) values (%d,%d,%d,0)", next, g, v), func(m map[int]row) { m[next] = row{next, g, v, 0, 100 + next} })
 				next++
 			case 1:
 				change(fmt.Sprintf("update t set v=%d where id=%d", v, id), func(m map[int]row) {
@@ -260,13 +352,70 @@ func TestNeverMissesAStaleRead(t *testing.T) {
 				})
 			case 8:
 				ask("select count(*) from t", func(m map[int]row) string { return fmt.Sprint(len(m)) })
+			case 9, 10, 11:
+				key := 1 + rng.IntN(10)
+				find := func(m map[int]row) int {
+					for k, r := range m {
+						if r.e == key {
+							return k
+						}
+					}
+					return 0
+				}
+				if n%4 == 0 {
+					change(fmt.Sprintf("insert into t(e,g,v,w) values (%d,%d,%d,0) on conflict (e) do nothing", key, g, v), func(m map[int]row) {
+						if find(m) == 0 {
+							m[next] = row{next, g, v, 0, key}
+							next++
+						}
+					})
+					continue
+				}
+				change(fmt.Sprintf("insert into t(e,g,v,w) values (%d,%d,%d,0) on conflict (e) do update set v=excluded.v", key, g, v), func(m map[int]row) {
+					k := find(m)
+					if k == 0 {
+						m[next] = row{next, g, v, 0, key}
+						next++
+						return
+					}
+					r := m[k]
+					r.v = v
+					m[k] = r
+				})
+			case 12:
+				change(fmt.Sprintf("update t set v=%d where e=%d", v, id), func(m map[int]row) {
+					for k, r := range m {
+						if r.e == id {
+							r.v = v
+							m[k] = r
+						}
+					}
+				})
+			case 13:
+				ask(fmt.Sprintf("select v from t where e=%d", id), func(m map[int]row) string {
+					return pick(m, func(r row) bool { return r.e == id }, func(r row) any { return r.v })
+				})
+			case 14:
+				ask(fmt.Sprintf("select v from t where g=%d order by id desc limit 1", g), func(m map[int]row) string {
+					top := row{}
+					for _, r := range m {
+						if r.g == g && r.id > top.id {
+							top = r
+						}
+					}
+					return fmt.Sprint(top.v)
+				})
 			default:
 				ask(fmt.Sprintf("select id from t where g=%d and v=%d", g, v), func(m map[int]row) string {
 					return pick(m, func(r row) bool { return r.g == g && r.v == v }, func(r row) any { return r.id })
 				})
 			}
 		}
-		h := build(t, entries, history.Options{})
+		opt := history.Options{}
+		if seed%2 == 1 {
+			opt.Catalog = &catalog.Catalog{Unique: map[string][]string{"t": {"id", "e"}}, Serial: map[string][]string{"t": {"id"}}}
+		}
+		h := build(t, entries, opt)
 		for _, l := range []int64{0, 5 * ms, 50 * ms, 500 * ms} {
 			ages := Scan(h, Keys, l+1)
 			for i, q := range reads {

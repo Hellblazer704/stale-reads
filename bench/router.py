@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare routing advice with a live router: bench/router.py PAIR_DIR OUT.json
+"""Compare routing advice with a live router: bench/router.py PAIR_DIR OUT.json [SEED:DELAY_MS ...]
 
 For each seed and delay: run the application on the primary alone, predict every
 policy from that log and the delay, then run each policy for real.
@@ -27,7 +27,7 @@ def predict(path, lag, *extra):
 
 
 rows = []
-for seed, lag in ((301, 60), (302, 200), (303, 600)):
+for seed, lag in ((int(s.split(':')[0]), int(s.split(':')[1])) for s in (sys.argv[3:] or ["411:60", "412:200", "413:600"])):
     subprocess.run([f"{here}/pair.sh", "delay", pair, f"{lag}ms"], check=True)
     time.sleep(1.5)
     start = os.path.getsize(log)

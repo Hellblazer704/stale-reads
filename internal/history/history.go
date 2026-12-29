@@ -33,15 +33,19 @@ type Cond struct {
 
 // Ref is one table use of a read.
 type Ref struct {
-	Table     int32
-	Conds     []Cond
-	Cols      map[int32]bool
-	All       bool
-	Exact     bool
-	FirstSeen int64   // when the log first showed this unique key; 0 if not applicable
-	Serial    bool    // FirstSeen comes from a sequence, so an unseen key means a new row
-	JoinOdds  float64 // share of the rows that joins to other tables pick; 1 if unknown
-	joins     []join
+	Table      int32
+	Conds      []Cond
+	Cols       map[int32]bool
+	All        bool
+	Exact      bool
+	FirstSeen  int64   // when the log first showed this unique key; 0 if not applicable
+	Serial     bool    // FirstSeen comes from a sequence, so an unseen key means a new row
+	JoinOdds   float64 // share of the rows that joins to other tables pick; 1 if unknown
+	Limited    bool    // a LIMIT may hide a matching row
+	Shown      float64 // if so, the share of the matching rows it lets through; 1 if unknown
+	Newest     int32   // the column it sorts by, last first; 0 if none
+	NeedsChild bool    // shown only once another table has a row that refers to it
+	joins      []join
 }
 
 // Read is a query that ran outside any writing transaction, or was pinned.
@@ -69,6 +73,12 @@ type Write struct {
 	Op             sqlscan.Op
 	Set            map[int32]bool // columns an UPDATE assigned; nil means all
 	Conds          []Cond         // values known for the row, before or after
+
+	// INSERT ... ON CONFLICT: the row was inserted, or was there already.
+	Conflict bool
+	Existed  bool   // an earlier INSERT in the log had the same key
+	Else     *Write // what DO UPDATE changed if it was there; nil for DO NOTHING
+	target   uint64 // hash of the conflict key; 0 if unknown
 
 	assigned map[int32]uint64 // exact new values of an UPDATE
 }
@@ -182,7 +192,7 @@ func Build(entries []pglog.Entry, opt Options) (*History, error) {
 		return nil, err
 	}
 	b := &builder{opt: opt, h: &History{Pins: []string{""}}, seed: maphash.MakeSeed(),
-		names: map[string]int32{}, tables: map[string]int32{}, users: map[string]int32{}, pins: map[string]int32{},
+		names: map[string]int32{"": 0}, tables: map[string]int32{}, users: map[string]int32{}, pins: map[string]int32{},
 		queries: map[string]int32{}, info: map[string]*stmtInfo{}, exact: map[string]cached{},
 		sessions: map[string]*session{}, seen: map[seenKey]int64{}, idMode: mode, idArg: arg,
 		setIDs: map[*sqlscan.TableRead]map[int32]bool{}, upIDs: map[*sqlscan.TableWrite]map[int32]bool{}}
@@ -626,7 +636,23 @@ func (b *builder) ref(tr *sqlscan.TableRead, bind binder) Ref {
 		cols = b.cols(tr.Cols)
 		b.setIDs[tr] = cols
 	}
-	r := Ref{Table: b.table(tr.Table), Cols: cols, All: tr.All, Exact: tr.Exact, JoinOdds: 1, joins: b.joins(tr)}
+	r := Ref{Table: b.table(tr.Table), Cols: cols, All: tr.All, Exact: tr.Exact, JoinOdds: 1, joins: b.joins(tr),
+		Limited: tr.Limited, Shown: 1, Newest: intern(b.names, tr.Newest)}
+	for _, p := range tr.Partners {
+		if p.Other != nil && b.unique(p.Other.Table, p.Their) {
+			if !p.Other.Exact || len(p.Other.Eq) > 1 {
+				r.Exact = false // the row it refers to may be filtered out
+			}
+			continue
+		}
+		r.Exact = false // a row without such a partner is not shown
+		if b.unique(tr.Table, p.Col) {
+			r.NeedsChild = true
+		}
+	}
+	if tr.Limited {
+		r.Shown = b.shown(tr, bind)
+	}
 	for col, ops := range tr.Eq {
 		if vals := b.hash(ops, bind); vals != nil {
 			r.Conds = append(r.Conds, b.cond(tr.Table, col, vals, ops, bind))
@@ -638,7 +664,65 @@ func (b *builder) ref(tr *sqlscan.TableRead, bind binder) Ref {
 	return r
 }
 
+// shown is the share of its matching rows that a query with a LIMIT returns, going
+// by the planner's statistics.
+func (b *builder) shown(tr *sqlscan.TableRead, bind binder) float64 {
+	if b.opt.Catalog == nil {
+		return 1
+	}
+	text, ok := bind(tr.Limit)
+	limit, err := strconv.ParseFloat(text, 64)
+	rows := b.opt.Catalog.Rows[tr.Table]
+	if !ok || err != nil || rows <= 0 {
+		return 1
+	}
+	for col := range tr.Eq {
+		if d := b.distinct(tr.Table, col); d > 0 {
+			rows /= d
+		}
+	}
+	return min(1, limit/max(1, rows))
+}
+
 func (b *builder) write(tw *sqlscan.TableWrite, s *session, query, user int32, bind binder) {
+	w := b.change(tw, query, user, bind)
+	if tw.Conflict {
+		w.Conflict = true
+		if tw.Else != nil {
+			up := b.change(tw.Else, query, user, bind)
+			for col, ops := range tw.Else.New {
+				// The row now holds this value whichever way it went only if an
+				// insert would have stored it too.
+				was, ok := tw.New[col]
+				if ok && len(was) == 1 {
+					x, _ := bind(was[0])
+					y, _ := bind(ops[0])
+					ok = x == y
+				}
+				if !ok || len(was) != 1 {
+					delete(up.assigned, intern(b.names, col))
+				}
+			}
+			w.Else = &up
+		}
+		if w.target = uint64(w.Table) + 1; len(tw.Target) == 0 {
+			w.target = 0
+		}
+		for _, col := range tw.Target {
+			vals := b.hash(tw.New[col], bind)
+			if len(vals) != 1 {
+				w.target = 0
+				break
+			}
+			w.target = maphash.Comparable(b.seed, [2]uint64{w.target, vals[0]})
+		}
+	}
+	s.writes = append(s.writes, w)
+	b.sideEffects(tw.Table, tw.Op, w.Conds, s, query, user, 0)
+}
+
+// change resolves one table write to column numbers and hashed values.
+func (b *builder) change(tw *sqlscan.TableWrite, query, user int32, bind binder) Write {
 	set, ok := b.upIDs[tw]
 	if !ok && tw.Op == sqlscan.Update {
 		set = b.cols(tw.Set)
@@ -676,8 +760,7 @@ func (b *builder) write(tw *sqlscan.TableWrite, s *session, query, user int32, b
 		}
 		add(col, vals)
 	}
-	s.writes = append(s.writes, w)
-	b.sideEffects(tw.Table, tw.Op, w.Conds, s, query, user, 0)
+	return w
 }
 
 // sideEffects adds the writes that cascades and triggers make unseen.
@@ -841,67 +924,97 @@ func (b *builder) observedOdds() {
 // row was last given. Object-relational mappers rewrite whole rows, so most of
 // what they assign does not change.
 func (b *builder) dropNoOps() {
+	type column struct{ table, col int32 }
 	type row struct {
-		table, col int32
-		key        uint64
+		column // the unique column that names the row
+		key    uint64
 	}
-	last := map[row]map[int32]uint64{}
-	byTable := map[int32][]row{}
+	type value struct {
+		hash uint64
+		at   int // which write gave it
+	}
+	const anyRow = -1
+	last := map[row]map[int32]value{}
+	// The same row can be named by another key, or by none. So a value counts only
+	// if no write that named rows differently has touched the column since.
+	by := map[column]map[int32]int{} // assigned column -> naming column -> last write
+	wiped := map[int32]int{}         // table -> last write that may have replaced rows
+	used := map[int32]map[uint64]bool{}
 	for i := range b.h.Writes {
 		w := &b.h.Writes[i]
-		var id row
-		found := false
-		if w.Op == sqlscan.Update {
-			for _, c := range w.Conds {
-				if c.Key && len(c.Vals) == 1 {
-					id, found = row{w.Table, c.Col, c.Vals[0]}, true
-					break
+		if w.Conflict && w.target != 0 {
+			if used[w.Table] == nil {
+				used[w.Table] = map[uint64]bool{}
+			}
+			w.Existed = used[w.Table][w.target]
+			used[w.Table][w.target] = true
+		}
+		up := w
+		if w.Op == sqlscan.Insert {
+			if up = w.Else; up == nil {
+				for _, c := range w.Conds { // a row that an UPDATE looked for in vain may exist now
+					if c.Key && !w.Conflict {
+						for _, v := range c.Vals {
+							delete(last, row{column{w.Table, c.Col}, v})
+						}
+					}
 				}
+				continue
 			}
 		}
-		switch {
-		case w.Op == sqlscan.Insert:
+		if up.Op != sqlscan.Update {
+			wiped[w.Table] = i + 1
+			delete(used, w.Table)
 			continue
-		case !found: // it may have changed any row
-			for _, r := range byTable[w.Table] {
-				if w.Set == nil {
-					delete(last, r)
-					continue
-				}
-				for c := range w.Set {
-					delete(last[r], c)
-				}
+		}
+		id, named := row{column: column{w.Table, anyRow}}, false
+		for _, c := range up.Conds {
+			if c.Key && len(c.Vals) == 1 {
+				id, named = row{column{w.Table, c.Col}, c.Vals[0]}, true
+				break
 			}
-			if w.Set == nil {
-				byTable[w.Table] = nil
-			}
-			continue
 		}
 		known := last[id]
-		if known == nil {
-			known = map[int32]uint64{}
+		if known == nil && named {
+			known = map[int32]value{}
 			last[id] = known
-			byTable[w.Table] = append(byTable[w.Table], id)
+		}
+		fresh := func(c int32, v value) bool {
+			if v.at <= wiped[w.Table] {
+				return false
+			}
+			for naming, at := range by[column{w.Table, c}] {
+				if naming != id.col && at >= v.at {
+					return false
+				}
+			}
+			return true
 		}
 		var set map[int32]bool
-		for c := range w.Set {
-			v, ok := w.assigned[c]
-			if ok && known[c] == v {
+		for c := range up.Set {
+			v, ok := up.assigned[c]
+			if old, have := known[c]; ok && have && old.hash == v && fresh(c, old) {
 				if set == nil {
-					set = maps.Clone(w.Set)
+					set = maps.Clone(up.Set)
 				}
 				delete(set, c)
+				continue
 			}
-			if ok {
-				known[c] = v
+			k := column{w.Table, c}
+			if by[k] == nil {
+				by[k] = map[int32]int{}
+			}
+			by[k][id.col] = i + 1
+			if ok && named {
+				known[c] = value{v, i + 1}
 			} else {
 				delete(known, c)
 			}
 		}
 		if set != nil {
-			w.Set = set
+			up.Set = set
 		}
-		w.assigned = nil
+		up.assigned = nil
 	}
 }
 

@@ -28,6 +28,8 @@ type user struct {
 	lsn     string
 }
 
+const perFolder = 5
+
 func main() {
 	primary := flag.String("primary", "", "connection string")
 	replica := flag.String("replica", "", "connection string")
@@ -55,8 +57,8 @@ func main() {
 	}
 	pri, rep := open(*primary), open(*replica)
 	tokens := open(*primary + " application_name=router") // left out of the log analysis
-	for _, sql := range []string{"create table if not exists docs(id int primary key, version bigint not null)",
-		"truncate docs", fmt.Sprintf("insert into docs select i, 0 from generate_series(1,%d) i", *docs)} {
+	for _, sql := range []string{"drop table if exists docs", "create table docs(folder int, slot int, version bigint not null, primary key(folder, slot))",
+		fmt.Sprintf("insert into docs select i/%d, i%%%d, 0 from generate_series(0,%d) i", perFolder, perFolder, *docs-1), "analyze docs"} {
 		if _, err := tokens.Exec(ctx, sql); err != nil {
 			log.Fatal(err)
 		}
@@ -88,14 +90,14 @@ func main() {
 				u := people[id]
 				u.Lock() // one request at a time per user
 				tag := fmt.Sprintf(" /*user='%d'*/", id)
-				favourite := 1 + (id*7+rng.IntN(3))%*docs
+				favourite := (id*7 + rng.IntN(3)) % *docs
 				doc := favourite
 				if rng.IntN(3) == 0 {
-					doc = 1 + rng.IntN(*docs)
+					doc = rng.IntN(*docs)
 				}
 				if rng.IntN(5) == 0 {
 					var v int64
-					if err := pri.QueryRow(ctx, "update docs set version = version + 1 where id = $1 returning version"+tag, doc).Scan(&v); err != nil {
+					if err := pri.QueryRow(ctx, "update docs set version = version + 1 where folder = $1 and slot = $2 returning version"+tag, doc/perFolder, doc%perFolder).Scan(&v); err != nil {
 						log.Fatal(err)
 					}
 					u.wrote[doc], u.lastEnd = v, time.Now()
@@ -131,8 +133,26 @@ func main() {
 					if toReplica {
 						db = rep
 					}
+					// One document, or the folder it is in: two views of the same row.
+					sql, args := "select folder, slot, version from docs where folder = $1 and slot = $2", []any{doc / perFolder, doc % perFolder}
+					if rng.IntN(3) == 0 {
+						sql, args = "select folder, slot, version from docs where folder = $1", args[:1]
+					}
+					rows, err := db.Query(ctx, sql+tag, args...)
+					if err != nil {
+						log.Fatal(err)
+					}
+					missesOwn, older := false, false
+					var folder, slot int
 					var v int64
-					if err := db.QueryRow(ctx, "select version from docs where id = $1"+tag, doc).Scan(&v); err != nil {
+					_, err = pgx.ForEachRow(rows, []any{&folder, &slot, &v}, func() error {
+						d := folder*perFolder + slot
+						missesOwn = missesOwn || v < u.wrote[d]
+						older = older || v < u.seen[d]
+						u.seen[d] = max(u.seen[d], v)
+						return nil
+					})
+					if err != nil {
 						log.Fatal(err)
 					}
 					mu.Lock()
@@ -140,17 +160,16 @@ func main() {
 					if toReplica {
 						moved++
 					}
-					if v < u.wrote[doc] {
+					if missesOwn {
 						own++
 					}
-					if v < u.seen[doc] {
+					if older {
 						back++
 					}
 					if waited > 0 {
 						waits = append(waits, waited)
 					}
 					mu.Unlock()
-					u.seen[doc] = max(u.seen[doc], v)
 				}
 				u.Unlock()
 				time.Sleep(time.Duration(rng.ExpFloat64() * float64(12*time.Millisecond)))

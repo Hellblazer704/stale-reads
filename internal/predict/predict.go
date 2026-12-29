@@ -3,6 +3,8 @@ package predict
 
 import (
 	"math"
+	"reflect"
+	"slices"
 	"sort"
 
 	"github.com/Hellblazer704/stale-reads/internal/history"
@@ -38,6 +40,33 @@ const Tick = 1000
 // Conflict says whether write w can change what read ref sees, and for a possible
 // conflict, how probable it is given the planner's statistics.
 func Conflict(ref *history.Ref, w *history.Write) (Certainty, float64) {
+	c, p := conflict(ref, w)
+	if !w.Conflict || ref.Table != w.Table {
+		return c, p
+	}
+	// The row was inserted, or it was there and DO UPDATE changed it.
+	if w.Existed {
+		p = 0
+	} else if c != None {
+		p /= 2
+	}
+	other, q := None, 0.0
+	if w.Else != nil {
+		other, q = conflict(ref, w.Else)
+		if !w.Existed {
+			q /= 2
+		}
+	}
+	if c == Likely && other == Likely {
+		return Likely, 1
+	}
+	if c == None && other == None {
+		return None, 0
+	}
+	return Possible, min(1, p+q)
+}
+
+func conflict(ref *history.Ref, w *history.Write) (Certainty, float64) {
 	if ref.Table != w.Table {
 		return None, 0
 	}
@@ -86,7 +115,19 @@ func Conflict(ref *history.Ref, w *history.Write) (Certainty, float64) {
 			return Likely, 1
 		}
 	}
-	if key || ref.Exact && matched == len(ref.Conds) {
+	if key {
+		return Likely, 1
+	}
+	if w.Op == sqlscan.Insert && ref.NeedsChild {
+		return Possible, 0 // the child row, when it comes, is the change that shows
+	}
+	if ref.Limited {
+		// A changed row may be outside the LIMIT. One that is new, or that was just
+		// given a new value in the column the list is sorted by, comes first.
+		if ref.Newest == 0 || w.Op != sqlscan.Insert && !w.Set[ref.Newest] {
+			odds *= ref.Shown
+		}
+	} else if ref.Exact && matched == len(ref.Conds) {
 		return Likely, 1
 	}
 	return Possible, odds
@@ -195,9 +236,9 @@ func Scan(h *history.History, method Method, horizon int64) []Ages {
 			last[w.User] = append(last[w.User], int32(i))
 		}
 	}
-	conflict := Conflict
+	judge := Conflict
 	if method != Keys {
-		conflict = func(*history.Ref, *history.Write) (Certainty, float64) { return Likely, 1 }
+		judge = func(*history.Ref, *history.Write) (Certainty, float64) { return Likely, 1 }
 	}
 	newest := func(list []int32, r *history.Read, ref *history.Ref, likely, possible *int64, a *Ages) {
 		t := r.T
@@ -211,7 +252,7 @@ func Scan(h *history.History, method Method, horizon int64) []Ages {
 			if after(w, r) {
 				continue
 			}
-			c, p := conflict(ref, w)
+			c, p := judge(ref, w)
 			if age < 0 && c == Likely {
 				c = Possible // the write may have come second
 			}
@@ -346,19 +387,9 @@ func Covered(h *history.History, m lag.Model, r *history.Read) (int64, bool) {
 // Run replays one policy.
 func Run(h *history.History, ages []Ages, m lag.Model, p Policy) *Result {
 	res := &Result{Policy: p, ByQuery: map[int32]*QueryResult{}, TotalCost: h.Busy}
-	type seenKey struct {
-		user int32
-		key  uint64
-	}
-	onPrimary := map[seenKey]int64{}
+	seen := newMemory(h, m.Max())
 	usersAll, usersLow, usersHigh := map[int32]bool{}, map[int32]bool{}, map[int32]bool{}
 	waitedFor := map[int32]int64{} // user -> commit an earlier read already waited for
-	byTable := map[int32][]int32{}
-	if p.Name == "sticky" { // the only policy that mixes servers
-		for i := range h.Writes {
-			byTable[h.Writes[i].Table] = append(byTable[h.Writes[i].Table], int32(i))
-		}
-	}
 	var waits []int64
 	for i := range h.Reads {
 		r := &h.Reads[i]
@@ -379,6 +410,7 @@ func Run(h *history.History, ages []Ages, m lag.Model, p Policy) *Result {
 		if r.Pinned != 0 {
 			q.Pinned++
 			q.PinWhy = r.Pinned
+			seen.add(r) // it ran on the primary
 			continue
 		}
 		res.Movable++
@@ -386,9 +418,8 @@ func Run(h *history.History, ages []Ages, m lag.Model, p Policy) *Result {
 			usersAll[r.User] = true
 		}
 		a := &ages[i]
-		k := seenKey{r.User, r.Key}
 		if p.Name == "sticky" && a.Gap < p.Window {
-			onPrimary[k] = r.T
+			seen.add(r)
 			continue
 		}
 		res.Moved++
@@ -441,10 +472,8 @@ func Run(h *history.History, ages []Ages, m lag.Model, p Policy) *Result {
 			}
 		}
 		if stale && r.User != history.Unknown {
-			if seen, ok := onPrimary[k]; ok {
-				c := hidden(h, byTable, r, r.T-behind, seen)
-				res.Backwards.add(c == Likely, c != None)
-			}
+			c := seen.missing(r, r.T-behind)
+			res.Backwards.add(c == Likely, c != None)
 		}
 	}
 	delete(usersHigh, history.Unknown)
@@ -456,21 +485,116 @@ func Run(h *history.History, ages []Ages, m lag.Model, p Policy) *Result {
 	return res
 }
 
-// hidden looks for a write that the user has seen the effect of, at time seen, but
-// that a replica showing the given state does not have.
-func hidden(h *history.History, byTable map[int32][]int32, r *history.Read, state, seen int64) Certainty {
+// memory holds which writes each user has seen the effect of, on the primary.
+type memory struct {
+	h       *history.History
+	byTable map[int32][]int32
+	horizon int64
+	seen    map[sight][]*history.Ref
+}
+
+type sight struct{ user, write int32 }
+
+// maxSights bounds how many different views of one write are kept per user.
+const maxSights = 8
+
+func newMemory(h *history.History, horizon int64) *memory {
+	s := &memory{h, map[int32][]int32{}, horizon, map[sight][]*history.Ref{}}
+	for i := range h.Writes {
+		s.byTable[h.Writes[i].Table] = append(s.byTable[h.Writes[i].Table], int32(i))
+	}
+	return s
+}
+
+// each calls f for the writes that may have changed what ref shows, committed after
+// from and up to the read's start, newest first, until f returns false.
+func (s *memory) each(r *history.Read, ref *history.Ref, from int64, f func(i int32, c Certainty) bool) {
+	list := s.byTable[ref.Table]
+	i := sort.Search(len(list), func(i int) bool { return s.h.Writes[list[i]].T > r.T })
+	for i--; i >= 0 && s.h.Writes[list[i]].T > from; i-- {
+		if c, _ := Conflict(ref, &s.h.Writes[list[i]]); c != None && !f(list[i], c) {
+			return
+		}
+	}
+}
+
+// add notes a read that ran on the primary.
+func (s *memory) add(r *history.Read) {
+	if r.User == history.Unknown {
+		return
+	}
+	for j := range r.Refs {
+		ref := &r.Refs[j]
+		s.each(r, ref, r.T-s.horizon, func(i int32, c Certainty) bool {
+			k := sight{r.User, i}
+			had := s.seen[k]
+			for _, o := range had {
+				if same(o, ref) {
+					return true
+				}
+			}
+			if len(had) < maxSights {
+				s.seen[k] = append(had, ref)
+			}
+			return true
+		})
+	}
+}
+
+// missing says whether a replica that shows the given state lacks a write whose
+// effect the user has seen, whichever query showed it.
+func (s *memory) missing(r *history.Read, state int64) Certainty {
 	best := None
 	for j := range r.Refs {
-		list := byTable[r.Refs[j].Table]
-		i := sort.Search(len(list), func(i int) bool { return h.Writes[list[i]].T > seen })
-		for i--; i >= 0 && h.Writes[list[i]].T > state; i-- {
-			c, _ := Conflict(&r.Refs[j], &h.Writes[list[i]])
-			if best = max(best, c); best == Likely {
-				return Likely
+		ref := &r.Refs[j]
+		s.each(r, ref, state, func(i int32, c Certainty) bool {
+			w := &s.h.Writes[i]
+			for _, o := range s.seen[sight{r.User, i}] {
+				if !overlap(ref, o, w) {
+					continue
+				}
+				if d, _ := Conflict(o, w); c == Likely && d == Likely {
+					best = Likely
+					return false
+				}
+				best = max(best, Possible)
 			}
+			return true
+		})
+		if best == Likely {
+			break
 		}
 	}
 	return best
+}
+
+// overlap reports whether two views of a table can show the same change by w: the
+// same row, and a column that w set.
+func overlap(a, b *history.Ref, w *history.Write) bool {
+	for i := range a.Conds {
+		for j := range b.Conds {
+			if a.Conds[i].Col == b.Conds[j].Col && !w.Set[a.Conds[i].Col] && !meet(a.Conds[i].Vals, b.Conds[j].Vals) {
+				return false
+			}
+		}
+	}
+	if w.Op != sqlscan.Update || a.All || b.All {
+		return true
+	}
+	for c := range w.Set {
+		if a.Cols[c] && b.Cols[c] {
+			return true
+		}
+	}
+	return false
+}
+
+func same(a, b *history.Ref) bool {
+	if a == b {
+		return true
+	}
+	return a.All == b.All && a.Exact == b.Exact && a.Limited == b.Limited && reflect.ValueOf(a.Cols).Pointer() == reflect.ValueOf(b.Cols).Pointer() &&
+		slices.EqualFunc(a.Conds, b.Conds, func(x, y history.Cond) bool { return x.Col == y.Col && slices.Equal(x.Vals, y.Vals) })
 }
 
 // SmallestWindow finds the shortest sticky window that keeps own stale reads at

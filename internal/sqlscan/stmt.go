@@ -34,12 +34,25 @@ type TableRead struct {
 	All   bool                 // looks at every column
 	Exact bool                 // the equalities are the only filter on this table
 	Joins []Join               // equalities with columns of other tables, not pinned to a value
+
+	Partners []Partner // tables whose rows decide which rows of this one appear
+	Limited  bool      // a LIMIT may hide matching rows
+	Limit    Operand   // how many rows it lets through, if Limited and known
+	Newest   string    // the column that a descending ORDER BY sorts by first
 }
 
 // Join says Col equals a column of another table, whose filter is Other.
 type Join struct {
 	Col   string
 	Other *TableRead
+}
+
+// Partner says that a row appears only with a row of another table whose column
+// Their equals its Col. Other is nil for a subquery, CTE or view.
+type Partner struct {
+	Col   string
+	Other *TableRead
+	Their string
 }
 
 // TableWrite is one table changed by a statement.
@@ -49,6 +62,12 @@ type TableWrite struct {
 	Old   map[string][]Operand // known values of the row before the change
 	New   map[string][]Operand // known values after it
 	Set   map[string]bool      // columns an UPDATE assigns
+
+	// INSERT ... ON CONFLICT changes the row that is there, or inserts one, and
+	// the log does not say which.
+	Conflict bool
+	Target   []string    // the conflict columns
+	Else     *TableWrite // DO UPDATE; nil for DO NOTHING
 }
 
 // Op is the kind of a write.
