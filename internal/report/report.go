@@ -199,6 +199,8 @@ func queryRow(h *history.History, q *predict.QueryResult, total int64, opt Optio
 		if q.Stale.High > 0 {
 			r.Why += ", though others' writes can arrive late"
 		}
+	case q.Unowned > 0:
+		r.Verdict, r.Why = "unsure", "the log does not show whose reads these are, and some may miss the reader's own write"
 	default:
 		r.Verdict, r.Why = "stick", "users would miss their own writes"
 		r.StickMS = float64(q.MaxStick+999) / 1000
@@ -225,6 +227,9 @@ func (r *Report) warn(h *history.History, st pglog.Stats, opt Options) {
 	}
 	if h.GuessedTriggers {
 		add("Some triggers use dynamic SQL; the tables they write are not counted.")
+	}
+	if opt.Identity != "none" && opt.Identity != "" && h.Users == 0 {
+		add("--user %s matched nothing in this log.", opt.Identity)
 	}
 	if h.Opaque > 0 {
 		add("%d CALL or DO statements may have written tables the log does not name.", h.Opaque)

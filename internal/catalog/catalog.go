@@ -67,7 +67,7 @@ func Load(ctx context.Context, conn *pgx.Conn) (*Catalog, error) {
 		where c.relkind in ('r','p') and a.attnum>0 and (a.attidentity<>'' or pg_get_expr(d.adbin, d.adrelid) like 'nextval(%') and`+user+`order by 1,2`); err != nil {
 		return nil, err
 	}
-	stats, err := conn.Query(ctx, `select `+name+`, greatest(c.reltuples,0)::float8, coalesce(s.attname,''), coalesce(s.n_distinct,0)::float8
+	stats, err := conn.Query(ctx, `select `+name+`, c.reltuples::float8, coalesce(s.attname,''), coalesce(s.n_distinct,0)::float8
 		from pg_class c join pg_namespace n on n.oid=c.relnamespace left join pg_stats s on s.schemaname=n.nspname and s.tablename=c.relname and not s.inherited
 		where c.relkind in ('r','p','m') and`+user)
 	if err != nil {
@@ -76,6 +76,9 @@ func Load(ctx context.Context, conn *pgx.Conn) (*Catalog, error) {
 	var st, sc string
 	var rowsEst, nd float64
 	if _, err := pgx.ForEachRow(stats, []any{&st, &rowsEst, &sc, &nd}, func() error {
+		if rowsEst < 0 { // never analyzed
+			return nil
+		}
 		c.Rows[st] = rowsEst
 		if nd < 0 { // a share of the rows
 			nd = -nd * rowsEst
@@ -164,6 +167,17 @@ func triggerWrites(src, lang string) []string {
 		}
 	}
 	return out
+}
+
+// Unanalyzed counts the tables without planner statistics.
+func (c *Catalog) Unanalyzed() int {
+	n := 0
+	for t := range c.Columns {
+		if _, ok := c.Rows[t]; !ok && c.Views[t] == nil {
+			n++
+		}
+	}
+	return n
 }
 
 // ReadFile loads a catalog saved as JSON.

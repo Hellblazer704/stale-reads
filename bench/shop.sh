@@ -13,11 +13,13 @@ mkdir -p "$out"
 sleep 1
 from=$(( $(stat -c %s "$pair/log/primary.json") + 1 ))
 "$bin/stale-reads" proxy --primary "$P" --replica "$R" --listen 127.0.0.1:6543 \
-  --observed "$out/observed.csv" --lag-trace "$out/lag.csv" --catalog "$out/catalog.json" 2>"$out/proxy.txt" &
+  --observed "$out/observed.csv" --lag-trace "$out/lag.csv" 2>"$out/proxy.txt" &
 px=$!
 sleep 1
 "$bin/shop" -db "host=127.0.0.1 port=6543 user=postgres dbname=postgres sslmode=disable" -seed "$seed" -for "${secs}s" "$@"
 sleep 0.5
 kill -INT $px; wait $px
+psql "$P" -qc analyze
+"$bin/stale-reads" catalog --db "$P" >"$out/catalog.json"
 tail -c +"$from" "$pair/log/primary.json" >"$out/primary.json"
 "$bin/stale-reads" validate --catalog "$out/catalog.json" --observed "$out/observed.csv" --lag-trace "$out/lag.csv" "$out/primary.json"

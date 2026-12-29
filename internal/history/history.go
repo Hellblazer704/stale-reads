@@ -739,8 +739,8 @@ func (b *builder) joinOdds(tr *sqlscan.TableRead) float64 {
 	}
 	for _, j := range tr.Joins {
 		n := b.distinct(tr.Table, j.Col)
-		rows := b.opt.Catalog.Rows[j.Other.Table]
-		if n <= 0 || rows <= 0 {
+		rows, ok := b.opt.Catalog.Rows[j.Other.Table]
+		if n <= 0 || !ok {
 			continue
 		}
 		for col := range j.Other.Eq {
@@ -748,7 +748,7 @@ func (b *builder) joinOdds(tr *sqlscan.TableRead) float64 {
 				rows /= d
 			}
 		}
-		odds = min(odds, max(1, rows)/n)
+		odds = min(odds, rows/n)
 	}
 	return odds
 }

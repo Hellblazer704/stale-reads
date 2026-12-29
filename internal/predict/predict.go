@@ -281,6 +281,7 @@ type QueryResult struct {
 	Stale    Range
 	Expected float64
 	Own      Range
+	Unowned  int           // possibly own stale reads whose user is unknown
 	By       map[int32]int // which writes got in the way, by query
 	MaxStick int64         // the window that would have removed every own stale read
 }
@@ -370,6 +371,8 @@ func Run(h *history.History, ages []Ages, m lag.Model, p Policy) *Result {
 			}
 			if a.Gap != Never {
 				q.MaxStick = max(q.MaxStick, a.Gap+1)
+			} else {
+				q.Unowned++
 			}
 		}
 		if stale && r.User != history.Unknown {

@@ -16,7 +16,7 @@ DATABASE_URL="$P sslmode=disable" "$mf" -migrate >"$out/migrate.txt" 2>&1
 sleep 2
 from=$(( $(stat -c %s "$pair/log/primary.json") + 1 ))
 "$bin/stale-reads" proxy -v --primary "$P" --replica "$R" --listen 127.0.0.1:6543 \
-  --observed "$out/observed.csv" --lag-trace "$out/lag.csv" --catalog "$out/catalog.json" 2>"$out/proxy.txt" &
+  --observed "$out/observed.csv" --lag-trace "$out/lag.csv" 2>"$out/proxy.txt" &
 px=$!
 sleep 1
 DATABASE_URL="host=127.0.0.1 port=6543 user=postgres dbname=miniflux sslmode=disable" "$mf" >"$out/miniflux.txt" 2>&1 &
@@ -25,5 +25,7 @@ sleep 1.5
 "$bin/mfdrive" -seed "$seed" -for "${secs}s" || true
 kill $app; wait $app || true
 kill -INT $px; wait $px
+psql "$P" -qc analyze
+"$bin/stale-reads" catalog --db "$P" >"$out/catalog.json"
 tail -c +"$from" "$pair/log/primary.json" >"$out/primary.json"
 "$bin/stale-reads" validate --queries --database miniflux --catalog "$out/catalog.json" --observed "$out/observed.csv" --lag-trace "$out/lag.csv" "$out/primary.json"

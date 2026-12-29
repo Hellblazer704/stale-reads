@@ -68,7 +68,7 @@ func run(ctx context.Context, args []string, out, errOut io.Writer) error {
 	case "check":
 		return check(ctx, args[1:], out)
 	case "catalog":
-		return saveCatalog(ctx, args[1:], out)
+		return saveCatalog(ctx, args[1:], out, errOut)
 	case "lag":
 		return recordLag(ctx, args[1:], out, errOut)
 	case "proxy":
@@ -268,7 +268,7 @@ and afterwards ALTER SYSTEM RESET both, then reload again.
 	return nil
 }
 
-func saveCatalog(ctx context.Context, args []string, out io.Writer) error {
+func saveCatalog(ctx context.Context, args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("catalog", flag.ContinueOnError)
 	db := fs.String("db", "", "connection string")
 	if err := fs.Parse(args); err != nil {
@@ -277,6 +277,9 @@ func saveCatalog(ctx context.Context, args []string, out io.Writer) error {
 	c, err := loadCatalog(ctx, *db)
 	if err != nil {
 		return err
+	}
+	if n := c.Unanalyzed(); n > 0 {
+		fmt.Fprintf(errOut, "note: %d tables have no planner statistics; run ANALYZE for better estimates\n", n)
 	}
 	return writeJSON(out, c)
 }
@@ -324,7 +327,7 @@ func runProxy(ctx context.Context, args []string, errOut io.Writer) error {
 	obsPath := fs.String("observed", "observed.csv", "where to write the comparisons")
 	lagPath := fs.String("lag-trace", "lag.csv", "where to write the measured lag")
 	catPath := fs.String("catalog", "", "where to write the catalog (optional)")
-	every := fs.Duration("every", 10*time.Millisecond, "lag sampling interval")
+	every := fs.Duration("every", 5*time.Millisecond, "lag sampling interval")
 	verbose := fs.Bool("v", false, "log replica errors")
 	var allow list
 	fs.Var(&allow, "allow-function", "user functions that only read, comma separated")
@@ -400,6 +403,7 @@ func validate(args []string, out, errOut io.Writer) error {
 	observed := fs.String("observed", "observed.csv", "comparisons from `stale-reads proxy`")
 	trace := fs.String("lag-trace", "", "measured lag from the same run")
 	fixed := fs.Duration("lag", 0, "a constant lag to predict with, instead of --lag-trace")
+	limit := fs.Float64("max-mean-error", 1, "fail if the best estimate's mean error exceeds this share, for use in CI")
 	byQuery := fs.Bool("queries", false, "list every query")
 	minReads := fs.Int("min-reads", 30, "leave queries with fewer reads out of the per-query errors")
 	asJSON := fs.Bool("json", false, "print JSON")
@@ -430,5 +434,11 @@ func validate(args []string, out, errOut io.Writer) error {
 	if *asJSON {
 		return writeJSON(out, c)
 	}
-	return report.WriteComparison(out, c, m, *byQuery)
+	if err := report.WriteComparison(out, c, m, *byQuery); err != nil {
+		return err
+	}
+	if e := c.Scores[0].MeanErr; e > *limit {
+		return fmt.Errorf("mean error %.2f pp is above --max-mean-error", e*100)
+	}
+	return nil
 }
