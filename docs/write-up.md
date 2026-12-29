@@ -15,7 +15,7 @@ replica that ran every read a second time.
 ## Column names do most of the work
 
 The obvious test is "was the same table written recently?". On busy applications the answer is
-nearly always yes. That baseline said 52% of reads would be stale where 24%
+nearly always yes. That baseline said 52% of reads would be stale where 22%
 really were, averaged over the 18 runs.
 
 Two cheap checks remove most of the false alarms: does the UPDATE set a column the read looks at,

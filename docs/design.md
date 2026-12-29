@@ -52,7 +52,9 @@ row by its key and still leave the answer as it was. For the best
 estimate, a possible conflict gets a probability from the planner's statistics: a filter on a
 column with 50 distinct values matches one row in 50. Writes of one transaction count once,
 since they tend to hit or miss together. Under a LIMIT, an updated row counts by the share of the matching rows
-that the limit shows. A new row, or one that just got a new value in the column of a descending sort, is taken to come first.
+that the limit shows. If the list sorts descending, a new row is taken
+to come first, and so is one that just got a new value in the sort column. An older row counts as shown if fewer newer rows than the limit
+are likely to match.
 
 The fourth row of the table matters more than it looks. Object-relational mappers save whole
 rows, so without it every save would appear to change every column.
