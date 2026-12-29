@@ -135,11 +135,15 @@ the runs with no added delay. The machine was a cloud VM with 4 vCPUs (Intel Xeo
 PostgreSQL 16.16, with both servers, the application and the load generator on it. The seeds of these runs were not used
 during development. Details and commands: [docs/results.md](docs/results.md).
 
-It is good at whole applications and weaker on single queries. Where it fails:
+It is good at whole applications and weaker on single queries. The comparison
+covers one thing: whether an answer differs from the primary's. The figures for a user's own writes, going
+backwards, sticky windows and waiting come from the same ages and are tested on made-up histories, but
+have not been compared with a live router. Where it fails:
 
 - **`ORDER BY ... LIMIT` over a wide filter.** It counts every matching row, though only the first
   few are shown, so the estimate is too high.
-- **Joins whose rows the log cannot place.** The worst single-query errors come from these.
+- **Joins, `OR` and access-control subqueries whose rows the log cannot place.** The worst single-query
+  errors come from these.
 - **Lag below about a millisecond.** PostgreSQL logs whole milliseconds, so a read that follows a
   write immediately is a toss-up. In the runs with no added delay the range missed more stale reads
   than in the others.
