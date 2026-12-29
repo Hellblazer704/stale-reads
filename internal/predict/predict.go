@@ -124,13 +124,26 @@ func conflict(ref *history.Ref, w *history.Write) (Certainty, float64) {
 	if ref.Limited {
 		// A changed row may be outside the LIMIT. One that is new, or that was just
 		// given a new value in the column the list is sorted by, comes first.
-		if ref.Newest == 0 || w.Op != sqlscan.Insert && !w.Set[ref.Newest] {
+		if ref.Newest == 0 || w.Op != sqlscan.Insert && !w.Set[ref.Newest] && !onTop(ref, w) {
 			odds *= ref.Shown
 		}
 	} else if ref.Exact && matched == len(ref.Conds) {
 		return Likely, 1
 	}
 	return Possible, odds
+}
+
+// onTop reports whether the row that w changed is recent enough to be among the
+// first rows of a list that starts with the newest.
+func onTop(ref *history.Ref, w *history.Write) bool {
+	if w.Newer < 0 || w.Op != sqlscan.Update {
+		return false
+	}
+	above := w.Newer
+	for i := range ref.Conds {
+		above *= ref.Conds[i].Odds
+	}
+	return above < ref.Limit
 }
 
 // after reports whether the write certainly followed the read.

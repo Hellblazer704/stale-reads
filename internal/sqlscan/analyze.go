@@ -335,7 +335,15 @@ func (a *analysis) limit(q *pg.SelectStmt, s *scope) {
 	}
 	for _, o := range q.SortClause {
 		by := o.GetSortBy()
-		c := a.column(by.GetNode(), s)
+		what := by.GetNode()
+		if name := strs(what.GetColumnRef().GetFields()); len(name) == 1 { // an output name comes first
+			for _, t := range q.TargetList {
+				if t.GetResTarget().Name == name[0] {
+					what = t.GetResTarget().Val
+				}
+			}
+		}
+		c := a.column(what, s)
 		if c.r == nil {
 			continue // a constant or an expression, such as CASE WHEN x IS NULL
 		}

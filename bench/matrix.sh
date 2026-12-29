@@ -16,22 +16,22 @@ while read -r app seed delay flags; do
   [ "$delay" = 0 ] || "${BIN:-/tmp}/stale-reads" validate "${common[@]}" --lag "$delay" "$d/primary.json" >"$d.fixed.json"
   echo "$app $seed $delay $flags: $(sed -n 3p "$d.txt")"
 done <<'RUNS'
-shop 401 50ms
-shop 402 500ms
-shop 403 0 -burst
-shop 404 50ms
-shop 405 500ms
-shop 406 0 -burst
-miniflux 401 50ms
-miniflux 402 200ms
-miniflux 403 1s
-miniflux 404 0
-gitea 401 50ms
-gitea 402 200ms
-gitea 403 1s
-gitea 404 0
-mlflow 401 50ms
-mlflow 402 200ms
-mlflow 403 1s
-mlflow 404 0
+shop 501 50ms
+shop 502 500ms
+shop 503 0 -burst
+shop 504 50ms
+shop 505 500ms
+shop 506 0 -burst
+miniflux 501 50ms
+miniflux 502 200ms
+miniflux 503 1s
+miniflux 504 0
+gitea 501 50ms
+gitea 502 200ms
+gitea 503 1s
+gitea 504 0
+mlflow 501 50ms
+mlflow 502 200ms
+mlflow 503 1s
+mlflow 504 0
 RUNS

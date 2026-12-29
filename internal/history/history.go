@@ -42,6 +42,7 @@ type Ref struct {
 	Serial     bool    // FirstSeen comes from a sequence, so an unseen key means a new row
 	JoinOdds   float64 // share of the rows that joins to other tables pick; 1 if unknown
 	Limited    bool    // a LIMIT may hide a matching row
+	Limit      float64 // how many rows it returns at most; 0 if unknown
 	Shown      float64 // if so, the share of the matching rows it lets through; 1 if unknown
 	Newest     int32   // the column it sorts by, last first; 0 if none
 	NeedsChild bool    // shown only once another table has a row that refers to it
@@ -73,6 +74,7 @@ type Write struct {
 	Op             sqlscan.Op
 	Set            map[int32]bool // columns an UPDATE assigned; nil means all
 	Conds          []Cond         // values known for the row, before or after
+	Newer          float64        // rows created after the one an UPDATE changes, by then; -1 if unknown
 
 	// INSERT ... ON CONFLICT: the row was inserted, or was there already.
 	Conflict bool
@@ -227,6 +229,7 @@ func Build(entries []pglog.Entry, opt Options) (*History, error) {
 		}
 	}
 	b.firstSeen()
+	b.newer()
 	b.observedOdds()
 	return h, nil
 }
@@ -651,7 +654,7 @@ func (b *builder) ref(tr *sqlscan.TableRead, bind binder) Ref {
 		}
 	}
 	if tr.Limited {
-		r.Shown = b.shown(tr, bind)
+		r.Limit, r.Shown = b.shown(tr, bind)
 	}
 	for col, ops := range tr.Eq {
 		if vals := b.hash(ops, bind); vals != nil {
@@ -666,22 +669,22 @@ func (b *builder) ref(tr *sqlscan.TableRead, bind binder) Ref {
 
 // shown is the share of its matching rows that a query with a LIMIT returns, going
 // by the planner's statistics.
-func (b *builder) shown(tr *sqlscan.TableRead, bind binder) float64 {
-	if b.opt.Catalog == nil {
-		return 1
-	}
+func (b *builder) shown(tr *sqlscan.TableRead, bind binder) (limit, share float64) {
 	text, ok := bind(tr.Limit)
 	limit, err := strconv.ParseFloat(text, 64)
-	rows := b.opt.Catalog.Rows[tr.Table]
-	if !ok || err != nil || rows <= 0 {
-		return 1
+	if !ok || err != nil {
+		return 0, 1
 	}
+	if b.opt.Catalog == nil || b.opt.Catalog.Rows[tr.Table] <= 0 {
+		return limit, 1
+	}
+	rows := b.opt.Catalog.Rows[tr.Table]
 	for col := range tr.Eq {
 		if d := b.distinct(tr.Table, col); d > 0 {
 			rows /= d
 		}
 	}
-	return min(1, limit/max(1, rows))
+	return limit, min(1, limit/max(1, rows))
 }
 
 func (b *builder) write(tw *sqlscan.TableWrite, s *session, query, user int32, bind binder) {
@@ -729,14 +732,14 @@ func (b *builder) change(tw *sqlscan.TableWrite, query, user int32, bind binder)
 		b.upIDs[tw] = set
 	}
 	w := Write{Table: b.table(tw.Table), Query: query, User: user, Op: tw.Op, Set: set}
-	add := func(col string, vals []uint64) {
+	add := func(col string, vals []uint64, ops []sqlscan.Operand) {
 		if vals != nil {
-			w.Conds = append(w.Conds, b.cond(tw.Table, col, vals, tw.New[col], bind))
+			w.Conds = append(w.Conds, b.cond(tw.Table, col, vals, ops, bind))
 		}
 	}
 	if tw.Op == sqlscan.Insert {
 		for col, ops := range tw.New {
-			add(col, b.hash(ops, bind))
+			add(col, b.hash(ops, bind), ops)
 		}
 	}
 	if tw.Op == sqlscan.Update {
@@ -758,7 +761,7 @@ func (b *builder) change(tw *sqlscan.TableWrite, query, user int32, bind binder)
 				vals = append(vals, next...)
 			}
 		}
-		add(col, vals)
+		add(col, vals, ops)
 	}
 	return w
 }
@@ -1060,6 +1063,53 @@ func (b *builder) firstSeen() {
 				if ref.FirstSeen == 0 || last < ref.FirstSeen {
 					ref.FirstSeen = last
 				}
+			}
+		}
+	}
+}
+
+// newer finds how many rows each UPDATE's row has above it in order of creation:
+// those inserted later in the log, or those with a higher sequence number.
+func (b *builder) newer() {
+	type column struct{ table, col int32 }
+	type row struct {
+		column
+		key uint64
+	}
+	inserts := map[int32]float64{}
+	born := map[row]float64{}
+	highest := map[column]int64{}
+	note := func(table int32, conds []Cond) {
+		for _, c := range conds {
+			if k := (column{table, c.Col}); c.Key && c.Num > highest[k] {
+				highest[k] = c.Num
+			}
+		}
+	}
+	next := 0
+	for i := range b.h.Writes {
+		w := &b.h.Writes[i]
+		for ; next < len(b.h.Reads) && b.h.Reads[next].T <= w.T; next++ {
+			for _, r := range b.h.Reads[next].Refs {
+				note(r.Table, r.Conds)
+			}
+		}
+		note(w.Table, w.Conds)
+		w.Newer = -1
+		if w.Op == sqlscan.Insert {
+			inserts[w.Table]++
+		}
+		for _, c := range w.Conds {
+			if !c.Key || len(c.Vals) != 1 {
+				continue
+			}
+			id := row{column{w.Table, c.Col}, c.Vals[0]}
+			if w.Op == sqlscan.Insert {
+				born[id] = inserts[w.Table]
+			} else if at, ok := born[id]; ok {
+				w.Newer = inserts[w.Table] - at
+			} else if c.Num > 0 {
+				w.Newer = float64(highest[id.column] - c.Num)
 			}
 		}
 	}

@@ -216,6 +216,34 @@ func TestHiddenRowsAreOnlyPossible(t *testing.T) {
 	}
 }
 
+// People work on the rows at the top of a list that starts with the newest.
+func TestRecentRowsLeadNewestFirstLists(t *testing.T) {
+	opt := history.Options{Catalog: &catalog.Catalog{Unique: map[string][]string{"r": {"id"}, "n": {"id"}}, Serial: map[string][]string{"n": {"id"}},
+		Rows: map[string]float64{"r": 100, "n": 100}}}
+	newest := "select v, case when born is null then 1 else 0 end as born_1, born as b from r order by born_1, b desc limit 2"
+	for _, c := range []struct {
+		write, read string
+		odds        float64
+	}{
+		{"update r set v=1 where id='c'", newest, 1},
+		{"update r set v=1 where id='b'", newest, 1},
+		{"update r set v=1 where id='a'", newest, 0.02}, // two are newer
+		{"update r set v=1 where id='z'", newest, 0.02}, // not made in this log
+		{"update r set v=1 where id='c'", "select v from r order by born limit 2", 0.02},
+		{"update n set v=1 where id=8", "select v from n order by id desc limit 2", 1}, // 9 is the highest seen
+		{"update n set v=1 where id=7", "select v from n order by id desc limit 2", 0.02},
+	} {
+		h := build(t, script(
+			[3]any{0, "a", "insert into r(id) values ('a')"}, [3]any{1, "a", "insert into r(id) values ('b')"}, [3]any{2, "a", "insert into r(id) values ('c')"},
+			[3]any{3, "a", "select v from n where id=9"},
+			[3]any{500, "a", c.write}, [3]any{510, "a", c.read}), opt)
+		r := outcome(h, 100, Policy{Name: "all"})
+		if r.Stale != (Range{0, 1}) || r.Expected < c.odds-0.001 || r.Expected > c.odds+0.001 {
+			t.Errorf("%s; %s: %v about %.3f, want about %.3f", c.write, c.read, r.Stale, r.Expected, c.odds)
+		}
+	}
+}
+
 // A user can go backwards without repeating a query: a list shows the new row, then
 // a page with that row alone shows the old one.
 func TestBackwardsAcrossQueries(t *testing.T) {
