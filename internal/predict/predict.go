@@ -1,0 +1,362 @@
+// Package predict replays a history against a lag model and a routing policy.
+package predict
+
+import (
+	"math"
+	"sort"
+
+	"github.com/Hellblazer704/stale-reads/internal/history"
+	"github.com/Hellblazer704/stale-reads/internal/lag"
+	"github.com/Hellblazer704/stale-reads/internal/sqlscan"
+)
+
+// Never is the age used when no conflicting write exists.
+const Never = int64(math.MaxInt64)
+
+// Certainty of a conflict between a read and a write.
+type Certainty uint8
+
+const (
+	None     Certainty = iota
+	Possible           // same table and columns, but the log cannot tell whether the rows meet
+	Likely             // the filters pin both to the same rows
+)
+
+// Method picks how conflicts are found. The two baselines exist to be beaten.
+type Method string
+
+const (
+	Keys   Method = "keys"   // tables, columns and key values
+	Tables Method = "tables" // any write to a table the read uses
+	Any    Method = "any"    // any write at all
+)
+
+// Conflict says whether write w can change what read ref sees.
+func Conflict(ref *history.Ref, w *history.Write) Certainty {
+	if ref.Table != w.Table {
+		return None
+	}
+	if w.Op == sqlscan.Whole {
+		return Possible
+	}
+	if w.Op == sqlscan.Update && !ref.All {
+		hit := false
+		for c := range w.Set {
+			if ref.Cols[c] {
+				hit = true
+				break
+			}
+		}
+		if !hit {
+			return None
+		}
+	}
+	matched, key := 0, false
+	keyKnown := false
+	for i := range ref.Conds {
+		rc := &ref.Conds[i]
+		for j := range w.Conds {
+			wc := &w.Conds[j]
+			if wc.Col != rc.Col {
+				continue
+			}
+			if !meet(rc.Vals, wc.Vals) {
+				return None
+			}
+			matched++
+			key = key || rc.Key
+			keyKnown = keyKnown || rc.Key
+		}
+	}
+	if w.Op == sqlscan.Insert && !keyKnown && ref.FirstSeen > 0 && ref.FirstSeen < w.T {
+		return None
+	}
+	if key || ref.Exact && matched == len(ref.Conds) {
+		return Likely
+	}
+	return Possible
+}
+
+func meet(a, b []uint64) bool {
+	for _, x := range a {
+		for _, y := range b {
+			if x == y {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Ages holds, for one read, how long before it the newest conflicting write
+// committed. A read is stale under a lag L exactly when its age is below L, so
+// one scan answers every lag at once.
+type Ages struct {
+	AnyLikely, AnyPossible int64
+	OwnLikely, OwnPossible int64
+	Gap                    int64 // since the user's last write of any kind
+}
+
+// Scan computes the ages of every read, looking back no further than horizon.
+func Scan(h *history.History, method Method, horizon int64) []Ages {
+	byTable := map[int32][]int32{}
+	type ut struct{ u, t int32 }
+	byUser := map[ut][]int32{}
+	last := map[int32][]int64{}
+	var unknownWrites = map[int32][]int32{}
+	for i := range h.Writes {
+		w := &h.Writes[i]
+		t := w.Table
+		if method == Any {
+			t = 0
+		}
+		byTable[t] = append(byTable[t], int32(i))
+		if w.User == history.Unknown {
+			unknownWrites[t] = append(unknownWrites[t], int32(i))
+		} else {
+			byUser[ut{w.User, t}] = append(byUser[ut{w.User, t}], int32(i))
+			last[w.User] = append(last[w.User], w.T)
+		}
+	}
+	conflict := Conflict
+	if method != Keys {
+		conflict = func(*history.Ref, *history.Write) Certainty { return Likely }
+	}
+	newest := func(list []int32, ref *history.Ref, t int64, likely, possible *int64) {
+		i := sort.Search(len(list), func(i int) bool { return h.Writes[list[i]].T > t })
+		for i--; i >= 0; i-- {
+			w := &h.Writes[list[i]]
+			age := t - w.T
+			if age >= horizon || age >= *likely {
+				return
+			}
+			switch conflict(ref, w) {
+			case Likely:
+				*likely, *possible = age, min(*possible, age)
+				return
+			case Possible:
+				*possible = min(*possible, age)
+			}
+		}
+	}
+	out := make([]Ages, len(h.Reads))
+	for i := range h.Reads {
+		r := &h.Reads[i]
+		a := &out[i]
+		*a = Ages{Never, Never, Never, Never, Never}
+		if r.Pinned != 0 {
+			continue
+		}
+		if r.User != history.Unknown {
+			l := last[r.User]
+			if j := sort.Search(len(l), func(j int) bool { return l[j] > r.T }); j > 0 {
+				a.Gap = r.T - l[j-1]
+			}
+		}
+		for j := range r.Refs {
+			ref := &r.Refs[j]
+			t := ref.Table
+			if method == Any {
+				if j > 0 {
+					break
+				}
+				t = 0
+			}
+			newest(byTable[t], ref, r.T, &a.AnyLikely, &a.AnyPossible)
+			if r.User != history.Unknown {
+				newest(byUser[ut{r.User, t}], ref, r.T, &a.OwnLikely, &a.OwnPossible)
+				if u := unknownWrites[t]; u != nil { // could be this user's
+					ignored := a.OwnLikely
+					newest(u, ref, r.T, &ignored, &a.OwnPossible)
+				}
+			}
+		}
+		if r.User == history.Unknown {
+			a.OwnPossible = a.AnyPossible
+		}
+	}
+	return out
+}
+
+// Policy is a routing rule.
+type Policy struct {
+	Name   string // all, sticky or wait
+	Window int64  // sticky: microseconds on the primary after a write
+}
+
+// Range is a count with its uncertainty: Low needs only the likely conflicts,
+// High adds the possible ones.
+type Range struct{ Low, High int }
+
+func (r *Range) add(low, high bool) {
+	if low {
+		r.Low++
+	}
+	if low || high {
+		r.High++
+	}
+}
+
+// Result is the outcome of one policy under one lag model.
+type Result struct {
+	Policy     Policy
+	Reads      int // reads judged, movable or not
+	Movable    int // reads that may run on a replica at all
+	Moved      int
+	MovedCost  int64
+	TotalCost  int64
+	Stale      Range // replica answer differs from the primary's
+	Own        Range // the user misses a write of their own
+	Backwards  Range // the user already saw the newer answer
+	UsersOwn   Range // distinct users who miss a write of their own
+	Users      int
+	Waits      int // wait: reads that found the replica behind
+	WaitMedian int64
+	WaitP99    int64
+	ByQuery    map[int32]*QueryResult
+}
+
+// QueryResult is a Result for one query.
+type QueryResult struct {
+	Query    int32
+	Reads    int
+	Pinned   int
+	PinWhy   int32
+	Moved    int
+	Cost     int64
+	InTxn    int
+	Stale    Range
+	Own      Range
+	MaxStick int64 // the window that would have removed every own stale read
+}
+
+// Covered reports whether read i can be judged: far enough from the start of
+// the log for earlier writes to be known, and inside the lag trace.
+func Covered(h *history.History, m lag.Model, r *history.Read) (int64, bool) {
+	s, ok := m.State(r.T)
+	return s, ok && r.T-h.Start >= m.Max()
+}
+
+// Run replays one policy.
+func Run(h *history.History, ages []Ages, m lag.Model, p Policy) *Result {
+	res := &Result{Policy: p, ByQuery: map[int32]*QueryResult{}, TotalCost: h.Busy}
+	type seenKey struct {
+		user int32
+		key  uint64
+	}
+	onPrimary := map[seenKey]int64{}
+	usersAll, usersLow, usersHigh := map[int32]bool{}, map[int32]bool{}, map[int32]bool{}
+	var waits []int64
+	for i := range h.Reads {
+		r := &h.Reads[i]
+		state, ok := Covered(h, m, r)
+		if !ok {
+			continue
+		}
+		res.Reads++
+		q := res.ByQuery[r.Query]
+		if q == nil {
+			q = &QueryResult{Query: r.Query}
+			res.ByQuery[r.Query] = q
+		}
+		q.Reads++
+		if r.InTxn {
+			q.InTxn++
+		}
+		if r.Pinned != 0 {
+			q.Pinned++
+			q.PinWhy = r.Pinned
+			continue
+		}
+		res.Movable++
+		if r.User != history.Unknown {
+			usersAll[r.User] = true
+		}
+		a := &ages[i]
+		k := seenKey{r.User, r.Key}
+		if p.Name == "sticky" && a.Gap < p.Window {
+			onPrimary[k] = r.T
+			continue
+		}
+		res.Moved++
+		res.MovedCost += r.Dur
+		q.Moved++
+		q.Cost += r.Dur
+		behind := r.T - state
+		if p.Name == "wait" && a.Gap != Never && a.Gap < behind {
+			res.Waits++
+			if t, ok := m.CatchUp(r.T-a.Gap, r.T); ok {
+				waits = append(waits, t-r.T)
+				if s, ok := m.State(t); ok {
+					behind = min(r.T-s, a.Gap)
+				} else {
+					behind = a.Gap
+				}
+			}
+		}
+		stale := a.AnyPossible < behind
+		res.Stale.add(a.AnyLikely < behind, stale)
+		q.Stale.add(a.AnyLikely < behind, stale)
+		if a.OwnPossible < behind {
+			likely := a.OwnLikely < behind
+			res.Own.add(likely, true)
+			q.Own.add(likely, true)
+			usersHigh[r.User] = true
+			if likely {
+				usersLow[r.User] = true
+			}
+			if a.Gap != Never {
+				q.MaxStick = max(q.MaxStick, a.Gap+1)
+			}
+		}
+		if stale && r.User != history.Unknown {
+			if seen, ok := onPrimary[k]; ok {
+				res.Backwards.add(seen >= r.T-a.AnyLikely && a.AnyLikely < behind, seen >= r.T-a.AnyPossible)
+			}
+		}
+	}
+	delete(usersHigh, history.Unknown)
+	res.Users, res.UsersOwn = len(usersAll), Range{len(usersLow), len(usersHigh)}
+	sort.Slice(waits, func(i, j int) bool { return waits[i] < waits[j] })
+	if n := len(waits); n > 0 {
+		res.WaitMedian, res.WaitP99 = waits[n/2], waits[n*99/100]
+	}
+	return res
+}
+
+// SmallestWindow finds the shortest sticky window that keeps own stale reads at
+// or below target, a share of the movable reads. ok is false if no window can,
+// because the log does not say whose reads they are.
+func SmallestWindow(h *history.History, ages []Ages, m lag.Model, target float64) (window int64, ok bool) {
+	movable := 0
+	var gaps []int64
+	for i := range h.Reads {
+		r := &h.Reads[i]
+		state, in := Covered(h, m, r)
+		if !in || r.Pinned != 0 {
+			continue
+		}
+		movable++
+		if ages[i].OwnPossible < r.T-state {
+			gaps = append(gaps, ages[i].Gap)
+		}
+	}
+	allowed := int(target * float64(movable))
+	if len(gaps) <= allowed {
+		return 0, true
+	}
+	sort.Slice(gaps, func(i, j int) bool { return gaps[i] > gaps[j] })
+	if gaps[allowed] == Never {
+		return 0, false
+	}
+	return roundUp(gaps[allowed] + 1), true
+}
+
+// roundUp gives two significant digits, in whole milliseconds.
+func roundUp(us int64) int64 {
+	step := int64(1000)
+	for us/step >= 100 {
+		step *= 10
+	}
+	return (us + step - 1) / step * step
+}
