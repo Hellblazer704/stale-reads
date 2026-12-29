@@ -313,7 +313,7 @@ type Result struct {
 	Backwards  Range   // the user already saw the newer answer
 	UsersOwn   Range   // distinct users who miss a write of their own
 	Users      int
-	Waits      int // wait: reads that found the replica behind
+	Waits      Range // wait: reads that found the replica behind, one at a time or side by side
 	WaitMedian int64
 	WaitP99    int64
 	ByQuery    map[int32]*QueryResult
@@ -352,6 +352,13 @@ func Run(h *history.History, ages []Ages, m lag.Model, p Policy) *Result {
 	}
 	onPrimary := map[seenKey]int64{}
 	usersAll, usersLow, usersHigh := map[int32]bool{}, map[int32]bool{}, map[int32]bool{}
+	waitedFor := map[int32]int64{} // user -> commit an earlier read already waited for
+	byTable := map[int32][]int32{}
+	if p.Name == "sticky" { // the only policy that mixes servers
+		for i := range h.Writes {
+			byTable[h.Writes[i].Table] = append(byTable[h.Writes[i].Table], int32(i))
+		}
+	}
 	var waits []int64
 	for i := range h.Reads {
 		r := &h.Reads[i]
@@ -390,9 +397,16 @@ func Run(h *history.History, ages []Ages, m lag.Model, p Policy) *Result {
 		q.Cost += r.Dur
 		behind := r.T - state
 		if p.Name == "wait" && a.Gap != Never && a.Gap < behind {
-			res.Waits++
-			if t, ok := m.CatchUp(r.T-a.Gap, r.T); ok {
-				waits = append(waits, t-r.T)
+			// If the user sends one request at a time, only the first read after
+			// a write waits. Requests sent side by side all do.
+			commit := r.T - a.Gap
+			first := waitedFor[r.User] != commit
+			waitedFor[r.User] = commit
+			res.Waits.add(first, true)
+			if t, ok := m.CatchUp(commit, r.T); ok {
+				if first {
+					waits = append(waits, t-r.T)
+				}
 				if s, ok := m.State(t); ok {
 					behind = min(r.T-s, a.Gap)
 				} else {
@@ -428,7 +442,8 @@ func Run(h *history.History, ages []Ages, m lag.Model, p Policy) *Result {
 		}
 		if stale && r.User != history.Unknown {
 			if seen, ok := onPrimary[k]; ok {
-				res.Backwards.add(seen >= r.T-a.AnyLikely && Surely(a.AnyLikely, behind), seen >= r.T-a.AnyPossible)
+				c := hidden(h, byTable, r, r.T-behind, seen)
+				res.Backwards.add(c == Likely, c != None)
 			}
 		}
 	}
@@ -439,6 +454,23 @@ func Run(h *history.History, ages []Ages, m lag.Model, p Policy) *Result {
 		res.WaitMedian, res.WaitP99 = waits[n/2], waits[n*99/100]
 	}
 	return res
+}
+
+// hidden looks for a write that the user has seen the effect of, at time seen, but
+// that a replica showing the given state does not have.
+func hidden(h *history.History, byTable map[int32][]int32, r *history.Read, state, seen int64) Certainty {
+	best := None
+	for j := range r.Refs {
+		list := byTable[r.Refs[j].Table]
+		i := sort.Search(len(list), func(i int) bool { return h.Writes[list[i]].T > seen })
+		for i--; i >= 0 && h.Writes[list[i]].T > state; i-- {
+			c, _ := Conflict(&r.Refs[j], &h.Writes[list[i]])
+			if best = max(best, c); best == Likely {
+				return Likely
+			}
+		}
+	}
+	return best
 }
 
 // SmallestWindow finds the shortest sticky window that keeps own stale reads at

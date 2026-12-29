@@ -44,7 +44,7 @@ type PolicyRow struct {
 	Backwards    Span    `json:"went_backwards"`
 	UsersLow     int     `json:"users_low"`
 	UsersHigh    int     `json:"users_high"`
-	Waits        float64 `json:"waits,omitempty"`
+	Waits        Span    `json:"waits"` // low: requests one at a time; high: side by side
 	WaitMedianMS float64 `json:"wait_median_ms,omitempty"`
 	WaitP99MS    float64 `json:"wait_p99_ms,omitempty"`
 }
@@ -165,7 +165,7 @@ func row(x *predict.Result) PolicyRow {
 		MovedReads: share(x.Moved, x.Reads), MovedTime: float64(x.MovedCost) / float64(max(1, x.TotalCost)),
 		Stale: span(x.Stale, x.Movable), Expected: x.Expected / float64(max(1, x.Movable)), OwnMissing: span(x.Own, x.Movable), Backwards: span(x.Backwards, x.Movable),
 		UsersLow: x.UsersOwn.Low, UsersHigh: x.UsersOwn.High,
-		Waits: share(x.Waits, x.Moved), WaitMedianMS: float64(x.WaitMedian) / 1000, WaitP99MS: float64(x.WaitP99) / 1000}
+		Waits: span(x.Waits, x.Moved), WaitMedianMS: float64(x.WaitMedian) / 1000, WaitP99MS: float64(x.WaitP99) / 1000}
 }
 
 // minReads is the evidence asked for before calling a query safe. With no stale
@@ -319,8 +319,8 @@ func (r *Report) WriteText(w io.Writer, top int) error {
 	t.Flush()
 	for _, p := range r.Policies {
 		if p.Name == "wait" {
-			fmt.Fprintf(w, "\nWaiting: %s of moved reads find the replica behind; they wait %s (median), %s (99th percentile).\n",
-				pct(p.Waits), msText(p.WaitMedianMS), msText(p.WaitP99MS))
+			fmt.Fprintf(w, "\nWaiting: %s of moved reads find the replica behind (low if each user sends one request at a time). The first read after a write waits %s (median), %s (99th percentile).\n",
+				p.Waits, msText(p.WaitMedianMS), msText(p.WaitP99MS))
 		}
 	}
 	fmt.Fprintf(w, "\nIf the lag were constant, moving every read:\n")

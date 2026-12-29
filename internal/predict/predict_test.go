@@ -97,8 +97,18 @@ func TestPolicies(t *testing.T) {
 		t.Errorf("sticky: %+v", r)
 	}
 	w := outcome(h, 100, Policy{Name: "wait"})
-	if w.Moved != 3 || w.Own.High != 0 || w.Waits != 2 || w.WaitP99 != 91*ms {
+	if w.Moved != 3 || w.Own.High != 0 || w.Waits != (Range{1, 2}) || w.WaitP99 != 91*ms {
 		t.Errorf("wait: %+v", w)
+	}
+	// The user saw the first of two missing writes, but not the second.
+	two := build(t, script(
+		[3]any{0, "a", "update t set v=1 where id=1"},
+		[3]any{10, "a", "select v from t where id=1"},
+		[3]any{20, "b", "update t set v=2 where id=1"},
+		[3]any{70, "a", "select v from t where id=1"},
+	), history.Options{Identity: "session"})
+	if r := outcome(two, 100, Policy{Name: "sticky", Window: 50 * ms}); r.Backwards != (Range{1, 1}) {
+		t.Errorf("two writes: %+v", r)
 	}
 	m := lag.Constant(100 * ms)
 	win, ok := SmallestWindow(h, Scan(h, Keys, m.Max()+1), m, 0)
