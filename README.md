@@ -68,10 +68,10 @@ not told apart here, so it is the worst case:
                                                  share of the movable reads that
 POLICY                               TIME MOVED  MISS OWN WRITE  WENT BACKWARDS  DIFFER FROM PRIMARY           USERS HIT
 move every read                      83.3%       4.75% to 11.8%  0%              about 5.67% (4.75% to 11.8%)  ?
-stick to primary 41ms after a write  7.90%       0.04% to 0.08%  0.04%           about 0.05% (0.04% to 0.08%)  ?
+stick to primary 41ms after a write  7.90%       0.04% to 0.08%  0.04% to 0.05%  about 0.05% (0.04% to 0.08%)  ?
 wait for own write (LSN)             83.3%       0%              0%              about 0.22% (0% to 1.11%)     ?
 
-Waiting: 98.7% of moved reads find the replica behind; they wait 193.021ms (median), 200ms (99th percentile).
+Waiting: 12.2% to 98.7% of moved reads find the replica behind (low if each user sends one request at a time). The first read after a write waits 200ms (median), 200ms (99th percentile).
 
 If the lag were constant, moving every read:
 LAG    MISS OWN WRITE   DIFFER FROM PRIMARY            STICKY WINDOW FOR 0.10%
@@ -135,10 +135,15 @@ the runs with no added delay. The machine was a cloud VM with 4 vCPUs (Intel Xeo
 PostgreSQL 16.16, with both servers, the application and the load generator on it. The seeds of these runs were not used
 during development. Details and commands: [docs/results.md](docs/results.md).
 
-It is good at whole applications and weaker on single queries. The comparison
-covers one thing: whether an answer differs from the primary's. The figures for a user's own writes, going
-backwards, sticky windows and waiting come from the same ages and are tested on made-up histories, but
-have not been compared with a live router. Where it fails:
+It is good at whole applications and weaker on single queries. The table
+covers one thing: whether an answer differs from the primary's.
+
+The policies were checked separately, with a small application and a real router, predicting from a log made
+before the replica was used. Over three delays, the shares of reads that miss the user's own write or go backwards were at
+most 0.53 points outside the predicted range, and the advised sticky window met its 0.1% target each time. The share of
+reads that wait was predicted 2.6 to 4.3 points too high even at the low end (17% to 21%, against 14% to 17%
+measured). That application names every row by its key, so this is an easy case
+([details](docs/results.md#routing-policies-against-a-live-router)). Where the tool fails:
 
 - **`ORDER BY ... LIMIT` over a wide filter.** It counts every matching row, though only the first
   few are shown, so the estimate is too high.

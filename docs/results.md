@@ -1,6 +1,7 @@
 # Results
 
-Every number here comes from `bench/matrix.sh`, scored by `bench/results.py`. Both ran on 29 December 2026.
+The prediction of stale reads was measured with `bench/matrix.sh` and scored by `bench/results.py`; the routing
+policies were measured with `bench/router.py`. All ran on 29 December 2026.
 
 **Machine.** Cloud VM, 4 vCPUs (Intel Xeon, 2.30 GHz), 15 GB of memory, Linux 6.18, PostgreSQL 16.16,
 Go 1.27.5. The primary, the replica, the proxy, the application and the load generator shared it.
@@ -67,6 +68,46 @@ The summary weighs every run equally, and every query with at least 30 reads in 
 - These are short, dense workloads. Real traffic has more think time and more users, so real shares of stale
   reads should be lower. The test is of the prediction, not of what to expect in production.
 
+## Routing policies against a live router
+
+The runs above ask both servers and compare. They cannot say whether a policy works, because every read
+still goes to the primary too. `bench/router` is a small application with a real router: 60 users, 150
+documents, 24 workers, one read per request sent to one server only. Each document has a version number,
+so the client itself notices when an answer is older than its own write or than one it has seen.
+
+For each delay the application first ran on the primary alone. The prediction used that log and the
+configured delay, nothing else. Then each policy ran for real for 12 seconds. Cells are predicted / measured,
+as shares of about 18,000 reads (fewer in the slow "wait" runs: 11,845, 5,107 and 1,936).
+
+| Seed, delay | Policy | Reads moved | Miss own write | Went backwards | Replica was behind | Median wait |
+|---|---|---|---|---|---|---|
+| 301, 60 ms | move all | 100.0% / 100.0% | 5.14% to 5.37% / 5.13% | 0.00% / 0.00% | | |
+| 301, 60 ms | stick 30 ms | 82.1% / 81.9% | 2.16% to 2.33% / 2.07% | 0.37% / 0.39% | | |
+| 301, 60 ms | stick 60 ms (advised) | 68.0% / 67.9% | 0.00% to 0.09% / 0.03% | 0.05% / 0.03% | | |
+| 301, 60 ms | wait | 100.0% / 100.0% | 0.00% / 0.00% | 0.00% / 0.00% | 17.1% to 32.0% / 14.5% | 42 / 42 ms |
+| 302, 200 ms | move all | 100.0% / 100.0% | 16.64% to 16.80% / 16.62% | 0.00% / 0.00% | | |
+| 302, 200 ms | stick 100 ms | 52.9% / 52.5% | 4.59% to 4.69% / 4.72% | 3.00% / 2.94% | | |
+| 302, 200 ms | stick 200 ms (advised) | 28.3% / 28.5% | 0.00% to 0.03% / 0.01% | 0.52% / 0.64% | | |
+| 302, 200 ms | wait | 100.0% / 100.0% | 0.00% / 0.00% | 0.00% / 0.00% | 20.3% to 71.7% / 16.0% | 179 / 160 ms |
+| 303, 600 ms | move all | 100.0% / 100.0% | 38.36% to 38.43% / 37.83% | 0.00% / 0.00% | | |
+| 303, 600 ms | stick 300 ms | 15.1% / 16.0% | 3.32% to 3.34% / 3.21% | 4.24% / 4.27% | | |
+| 303, 600 ms | stick 570 ms (advised) | 3.1% / 4.1% | 0.07% to 0.08% / 0.06% | 0.75% / 0.70% | | |
+| 303, 600 ms | wait | 100.0% / 100.0% | 0.00% / 0.00% | 0.00% / 0.00% | 20.6% to 97.5% / 17.1% | 578 / 539 ms |
+
+- The measured shares that miss an own write or go backwards were at most 0.53 points outside the predicted range.
+  Many are slightly outside it: the range covers what the log leaves open, not the differences between two runs.
+- The advised window kept own stale reads under the 0.1% target in all three runs. It does not stop reads going
+  backwards, which the report shows as well.
+- The share of reads that wait was predicted too high every time, by 2.6 to 4.3 points at the low end. Requests that
+  wait slow the user down, so fewer reads fall inside the lag than in the log. The high end is for clients that send
+  requests side by side, which this one does not, so it is untested.
+- This is the easy case for the tool: every query names its row, and the user is in a comment. It tests the
+  policy arithmetic, not the conflict rules, and the application was written for this project.
+
+A first trial (seed 3) exposed two mistakes. The tool counted every read within the lag of a write as waiting,
+71.5% against 16.2% measured. And it missed some reads that went backwards when a second write followed the one the user had seen.
+Both were fixed before the runs above, which are the only runs of the fixed version with new seeds.
+
 ## Cost of logging every statement
 
 `bench/overhead.sh`: pgbench at scale 20, 8 clients, prepared statements, as fast as possible, 5 runs of
@@ -96,4 +137,7 @@ go install miniflux.app/v2@v2.3.7
 # download gitea-1.27.3-linux-amd64 and point GITEA at it
 bench/matrix.sh /tmp/pair /tmp/eval
 bench/results.py /tmp/eval docs/validation.svg
+
+go build -o /tmp/router ./bench/router
+bench/router.py /tmp/pair /tmp/router.json
 ```

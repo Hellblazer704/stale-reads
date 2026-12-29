@@ -53,6 +53,17 @@ plenty for a program to lose a race with itself.
 That last one is worth remembering without the tool. "Our lag is under a millisecond" does not make
 read-after-write safe.
 
+## The policy that slows its own traffic
+
+Comparing answers on two servers says nothing about a routing policy, so a small application
+with a real router ran each one. Moving everything and sticky windows matched. Waiting did not: the tool
+said 71.5% of reads would wait, and 16.2% did.
+
+The tool had taken every read within 200 ms of a write to be a waiting read. But a user who waits for
+the first one sends the next request later, and by then the replica has caught up. A log shows the
+traffic as it was, and a policy that blocks people changes it. The report now gives both cases, one request
+at a time and many side by side. Even so it is a few points high.
+
 ## A sticky window that never ends
 
 Miniflux updates the user's `last_login_at` and the API key's last-used time on every API request.
