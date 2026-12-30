@@ -15,7 +15,7 @@ replica that ran every read a second time.
 ## Column names do most of the work
 
 The obvious test is "was the same table written recently?". On busy applications the answer is
-nearly always yes. That baseline said 52% of reads would be stale where 22%
+nearly always yes. That baseline said 50% of reads would be stale where 24%
 really were, averaged over the 18 runs.
 
 Two cheap checks remove most of the false alarms: does the UPDATE set a column the read looks at,
@@ -70,6 +70,14 @@ The random tests had no `INSERT ... ON CONFLICT DO UPDATE`, and in the test appl
 query that finds the same row by another key, it then reasoned that an existing row cannot be the inserted one, and
 reported no conflict. In a small test with 30 people, saved by email and read by id, 84% of those reads were stale and the estimate was 0.5%. An
 upsert is now both an insert and an update, and the random tests include them.
+
+## A shortcut that threw away the answer
+
+To save memory, the tool kept only the 40 newest possible conflicts of each read. The newest ones decide, the reasoning went. They do when
+each is likely to matter. But a list of 20 products out of 5,000 meets each write with a chance of 1 in 250, and in half a second there were
+hundreds of writes. One shop query came out at 15% where 53% was real. The first explanation written down, that shoppers favour the
+products at the top, sounded right and was wrong: the test shop does nothing of the kind. Counting every conflict gave an
+estimate within 9 points for every query of that run.
 
 ## A sticky window that never ends
 

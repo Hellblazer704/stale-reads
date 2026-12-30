@@ -1,7 +1,7 @@
 # Results
 
 The prediction of stale reads was measured with `bench/matrix.sh` and scored by `bench/results.py`; the routing
-policies were measured with `bench/router.py`. All ran on 29 December 2026.
+policies were measured with `bench/router.py`. All ran on 29 and 30 December 2026.
 
 **Machine.** Cloud VM, 4 vCPUs (Intel Xeon, 2.30 GHz), 15 GB of memory, Linux 6.18, PostgreSQL 16.16,
 Go 1.27.5. The primary, the replica, the proxy, the application and the load generator shared it.
@@ -15,12 +15,17 @@ with the users and rows that earlier ones left.
 compared the rows. *Really stale* is the share of reads whose rows differed. The delay is
 `recovery_min_apply_delay`; "none, bursts" adds no delay but rewrites 200,000 rows every few seconds.
 
-**Seeds.** 501 to 506. All other seeds were used while the tool was being written, or for an earlier version. Two earlier versions
-had their own runs: seeds 201 to 206 without MLflow (whole runs off by 1.5 points on average and 7.0 at worst, single queries by 2.0 and
-57.4), and seeds 401 to 406 (1.1 and 4.7, 1.7 and 51.4). A review of the first found that it mishandled upserts, trusted lists cut off
-by a LIMIT, and missed users going backwards between different queries. The second put "newest first" lists far too low, by 69
-points in one run of the review. The version measured here follows how recent a changed row is. The recordings were scored
-once more after a last fix to it, made before any of their results were looked at.
+**Seeds.** 601 to 606. All other seeds were used while the tool was being written, or for an earlier version. The earlier versions
+had their own runs, and what those and a review showed was fixed before the next. Errors in points, mean and worst:
+
+| Seeds | Whole run | Single query | What was wrong |
+|---|---|---|---|
+| 201 to 206, no MLflow | 1.5 / 7.0 | 2.0 / 57.4 | upserts mishandled, lists cut off by a LIMIT trusted, going backwards between different queries missed |
+| 401 to 406 | 1.1 / 4.7 | 1.7 / 51.4 | "newest first" lists far too low, by 69 points in one run of the review |
+| 501 to 506 | 1.1 / 7.0 | 1.7 / 67.4 | only the 40 newest possible conflicts of a read were counted |
+| **601 to 606** | **1.2 / 4.9** | **1.7 / 72.9** | the runs below |
+
+The averages hardly moved, since each fix concerns a few queries. The workloads differ between seeds, so small differences mean nothing.
 
 ## Runs
 
@@ -29,38 +34,38 @@ measured lag, which is all that is known before a replica exists.
 
 | App | Added delay | Reads compared | Really stale | Estimate | Range | Mean / worst query error (pp) | Missed by the range | Same-table baseline | Its mean / worst error (pp) | Estimate from the delay alone |
 |---|---|---|---|---|---|---|---|---|---|---|
-| gitea 504 | none | 35,132 | 0.0% | 0.0% | 0.0% to 0.2% | 0.0 / 0.5 | 5 of 14 | 0.2% | 0.3 / 2.4 |  |
-| gitea 501 | 50ms | 36,532 | 1.5% | 1.2% | 1.0% to 3.3% | 0.6 / 18.4 | 53 of 542 | 9.3% | 8.6 / 85.0 | 1.5% |
-| gitea 502 | 200ms | 36,900 | 5.1% | 4.8% | 3.5% to 9.4% | 1.9 / 65.2 | 56 of 1,885 | 21.3% | 23.3 / 79.4 | 5.0% |
-| gitea 503 | 1s | 35,798 | 15.3% | 14.5% | 10.0% to 23.7% | 2.9 / 67.4 | 10 of 5,481 | 41.2% | 31.3 / 97.8 | 14.5% |
-| miniflux 504 | none | 12,754 | 0.1% | 0.3% | 0.0% to 7.1% | 0.1 / 1.0 | 6 of 7 | 14.1% | 11.4 / 28.3 |  |
-| miniflux 501 | 50ms | 11,704 | 17.6% | 14.7% | 4.9% to 30.5% | 1.8 / 12.0 | 19 of 2,062 | 84.9% | 49.6 / 99.8 | 15.4% |
-| miniflux 502 | 200ms | 11,803 | 31.4% | 29.9% | 7.2% to 37.4% | 1.6 / 7.2 | 2 of 3,708 | 94.0% | 53.3 / 99.2 | 30.0% |
-| miniflux 503 | 1s | 12,095 | 40.2% | 39.7% | 12.0% to 46.2% | 4.6 / 25.1 | 3 of 4,865 | 97.6% | 46.7 / 97.9 | 39.7% |
-| mlflow 504 | none | 12,608 | 0.0% | 0.0% | 0.0% to 0.1% | 0.0 / 0.2 | 0 of 0 | 0.2% | 0.3 / 1.1 |  |
-| mlflow 501 | 50ms | 13,210 | 1.1% | 0.9% | 0.5% to 2.3% | 1.3 / 11.0 | 43 of 145 | 20.6% | 31.0 / 75.5 | 1.3% |
-| mlflow 502 | 200ms | 12,884 | 6.8% | 7.2% | 5.3% to 9.5% | 3.9 / 40.0 | 36 of 880 | 31.1% | 40.2 / 94.8 | 7.6% |
-| mlflow 503 | 1s | 14,585 | 20.6% | 21.3% | 16.4% to 21.7% | 4.4 / 44.7 | 18 of 3,002 | 33.0% | 21.9 / 76.1 | 21.4% |
-| shop 503 | none, bursts | 24,697 | 22.0% | 24.3% | 7.2% to 44.0% | 2.5 / 9.0 | 439 of 5,435 | 45.5% | 23.7 / 51.4 |  |
-| shop 506 | none, bursts | 19,893 | 23.1% | 25.2% | 12.9% to 46.4% | 1.8 / 8.2 | 578 of 4,593 | 44.0% | 22.6 / 51.4 |  |
-| shop 501 | 50ms | 39,302 | 35.4% | 34.8% | 15.9% to 45.5% | 0.7 / 3.1 | 98 of 13,903 | 100.0% | 44.4 / 99.3 | 34.8% |
-| shop 504 | 50ms | 8,190 | 51.5% | 51.3% | 9.9% to 66.1% | 0.5 / 1.8 | 16 of 4,215 | 93.3% | 44.8 / 99.7 | 51.6% |
-| shop 502 | 500ms | 36,646 | 61.6% | 54.6% | 27.9% to 69.4% | 5.5 / 38.7 | 103 of 22,563 | 99.9% | 33.2 / 94.5 | 54.6% |
-| shop 505 | 500ms | 12,302 | 67.9% | 67.4% | 41.0% to 71.8% | 0.8 / 5.4 | 22 of 8,358 | 100.0% | 37.1 / 98.2 | 67.5% |
+| gitea 604 | none | 35,529 | 0.0% | 0.0% | 0.0% to 0.2% | 0.0 / 0.8 | 2 of 11 | 0.1% | 0.1 / 1.8 |  |
+| gitea 601 | 50ms | 40,521 | 1.7% | 1.4% | 1.2% to 3.3% | 0.3 / 5.2 | 49 of 679 | 9.3% | 9.0 / 87.6 | 1.6% |
+| gitea 602 | 200ms | 41,286 | 5.8% | 5.2% | 3.9% to 10.6% | 1.8 / 59.5 | 65 of 2,387 | 22.9% | 22.3 / 78.7 | 5.4% |
+| gitea 603 | 1s | 35,950 | 14.9% | 13.8% | 9.8% to 24.4% | 2.6 / 72.9 | 12 of 5,341 | 44.0% | 26.6 / 100.0 | 13.9% |
+| miniflux 604 | none | 12,951 | 0.0% | 0.3% | 0.0% to 7.8% | 0.1 / 0.9 | 3 of 5 | 13.1% | 10.1 / 31.9 |  |
+| miniflux 601 | 50ms | 16,389 | 23.9% | 19.5% | 6.0% to 32.9% | 2.2 / 18.9 | 6 of 3,914 | 87.8% | 48.6 / 99.4 | 19.9% |
+| miniflux 602 | 200ms | 14,259 | 32.2% | 31.6% | 7.3% to 38.4% | 1.7 / 10.8 | 4 of 4,598 | 93.9% | 54.1 / 99.4 | 31.7% |
+| miniflux 603 | 1s | 12,176 | 39.6% | 39.7% | 11.7% to 45.4% | 4.8 / 30.2 | 1 of 4,816 | 97.9% | 47.0 / 100.0 | 39.7% |
+| mlflow 604 | none | 14,798 | 0.0% | 0.0% | 0.0% to 0.1% | 0.0 / 0.1 | 0 of 0 | 0.2% | 0.4 / 1.4 |  |
+| mlflow 601 | 50ms | 12,724 | 0.6% | 0.6% | 0.3% to 1.9% | 1.3 / 13.0 | 29 of 81 | 20.7% | 27.1 / 78.4 | 1.0% |
+| mlflow 602 | 200ms | 12,577 | 6.9% | 7.2% | 5.4% to 9.6% | 3.4 / 38.0 | 33 of 870 | 31.4% | 34.6 / 93.1 | 7.7% |
+| mlflow 603 | 1s | 11,725 | 18.7% | 19.6% | 15.0% to 20.1% | 4.6 / 48.5 | 7 of 2,193 | 32.3% | 23.4 / 73.9 | 19.7% |
+| shop 603 | none, bursts | 12,346 | 13.0% | 8.1% | 1.6% to 22.3% | 8.4 / 23.2 | 175 of 1,611 | 16.1% | 12.2 / 46.9 |  |
+| shop 606 | none, bursts | 22,830 | 21.3% | 16.9% | 1.5% to 40.6% | 3.6 / 12.4 | 382 of 4,864 | 27.4% | 13.4 / 48.9 |  |
+| shop 601 | 50ms | 10,459 | 62.8% | 62.5% | 33.1% to 65.5% | 0.4 / 1.6 | 24 of 6,568 | 100.0% | 44.0 / 99.7 | 62.7% |
+| shop 604 | 50ms | 11,000 | 62.1% | 61.8% | 34.4% to 79.7% | 0.3 / 1.0 | 25 of 6,831 | 99.7% | 46.2 / 100.0 | 61.9% |
+| shop 602 | 500ms | 50,845 | 75.5% | 72.5% | 27.0% to 79.9% | 2.2 / 12.7 | 291 of 38,385 | 100.0% | 23.8 / 90.7 | 72.5% |
+| shop 605 | 500ms | 10,160 | 57.7% | 57.9% | 23.0% to 65.5% | 0.2 / 1.8 | 0 of 5,866 | 100.0% | 41.6 / 98.6 | 57.9% |
 
 ## Summary
 
-18 runs, 387,035 reads compared, 81,658 really stale, 1507 of those outside the range (1.85%).
+18 runs, 378,525 reads compared, 89,020 really stale, 1108 of those outside the range (1.24%).
 
 | Predictor | Whole run: mean / worst error (pp) | Per query: mean / worst error (pp) |
 |---|---|---|
-| best estimate | 1.1 / 7.0 | 1.7 / 67.4 |
-| low end | 12.5 / 41.5 | 6.3 / 100.0 |
-| high end | 7.4 / 23.4 | 6.2 / 98.5 |
-| baseline: same table written | 29.4 / 67.3 | 23.4 / 99.8 |
-| baseline: anything written | 52.0 / 93.5 | 61.0 / 100.0 |
+| best estimate | 1.2 / 4.9 | 1.7 / 72.9 |
+| low end | 14.2 / 48.5 | 6.4 / 100.0 |
+| high end | 6.2 / 19.3 | 5.6 / 98.4 |
+| baseline: same table written | 25.6 / 63.9 | 22.1 / 100.0 |
+| baseline: anything written | 46.9 / 93.7 | 60.9 / 100.0 |
 
-372 query and run pairs with at least 30 reads.
+365 query and run pairs with at least 30 reads.
 
 The summary weighs every run equally, and every query with at least 30 reads in a run equally.
 
@@ -68,20 +73,20 @@ The summary weighs every run equally, and every query with at least 30 reads in 
 
 - The estimate for a whole application is usually within two points. The baseline is closest where
   hardly anything is stale.
-- The worst whole run is shop 502, and one query causes it: products of a category by id, with a LIMIT. The shop sells the
-  products at the top of its lists most, which the log does not reveal: 15% estimated, 53% real.
+- The worst whole run is shop 603: no added delay, real write bursts, and reads that follow writes within a
+  fraction of a millisecond. Log timestamps are too coarse there.
 - The worst single queries are a Gitea access check with `OR` and subqueries, and MLflow's runs sorted by a metric, both estimated too
-  high. "Newest runs first" in MLflow is close: 138 stale reads predicted and 137 real at 200 ms, 430 and 436 at one second.
-- When an estimate for a list is too low, the high end of the range still holds. That is the figure to act on.
-- With an added delay of 200 ms or more, 250 of 50,742 stale reads (0.5%) were outside the range. Two thirds of all that were
-  outside it come from the two runs with bursts and no added delay, where log timestamps are too coarse.
+  high. "Newest runs first" in MLflow is close: 114 stale reads predicted and 125 real at 200 ms, 320 and 317 at one second.
+- Some queries are estimated too low, by up to 30 points: a sorted entry list in Miniflux with 19% against 49%.
+  The high end of the range missed 1 of that run's 4,816 stale reads. It is the figure to act on.
+- With an added delay of 200 ms or more, 413 of 64,456 stale reads (0.6%) were outside the range.
 - The low end is not proof. A write can match a row by its key and still leave the answer as it was.
 - These are short, dense workloads. Real traffic has more think time and more users, so real shares of stale
   reads should be lower. The test is of the prediction, not of what to expect in production.
 
 ## Routing policies against a live router
 
-Measured with the version before the last change, which only concerns queries with a LIMIT. This application has none.
+Measured before the last two fixes. Those change the best estimate for queries that name no single row, and none of the columns below.
 
 The runs above ask both servers and compare. They cannot say whether a policy works, because every read
 still goes to the primary too. `bench/router` is a small application with a real router: 60 users, 150
